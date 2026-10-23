@@ -4,6 +4,7 @@ Run explicitly with QT_QPA_PLATFORM=wayland (or xcb) on a desktop. The
 offscreen/minimal platforms cannot reproduce a native window being replaced.
 """
 
+import os
 from pathlib import Path
 import threading
 import tempfile
@@ -121,9 +122,13 @@ class NativeWindowSurfaceTests(unittest.TestCase):
         self.close_window()
         self.tmp.cleanup()
 
-    def show_window(self):
+    def show_window(self, *, diagnostics=False):
         settings = QSettings(str(self.settings_path), QSettings.Format.IniFormat)
         self.window = ObservedFinderWindow(self.root, settings=settings, auto_scan=False)
+        if diagnostics:
+            # Observe initial native paints rather than requesting an extra one.
+            self.window._diagnostics = DiagnosticInterface(
+                self.window, directory=self.root / "diagnostics")
         self.window.show()
         # Snapshot before pumping events: restored readers begin loading
         # asynchronously and must not replace even the first visible surface.
@@ -178,6 +183,24 @@ class NativeWindowSurfaceTests(unittest.TestCase):
         wait_until(
             lambda: abs(tab.page.scrollPosition().y() / tab.view.zoomFactor() - position) < 3
         )
+
+    def diagnostic_snapshot(self):
+        responses, errors = [], []
+
+        def query():
+            try:
+                responses.append(query_endpoint(self.window._diagnostics.path, "snapshot"))
+            except Exception as error:
+                errors.append(error)
+
+        worker = threading.Thread(target=query)
+        worker.start()
+        wait_until(lambda: not worker.is_alive())
+        worker.join()
+        if errors:
+            raise errors[0]
+        self.assertTrue(responses[0]["ok"], responses[0])
+        return responses[0]["data"]
 
     def test_first_second_and_reopened_reader_preserve_native_window(self):
         self.show_window()
@@ -277,14 +300,29 @@ class NativeWindowSurfaceTests(unittest.TestCase):
         for _ in range(2):
             QCoreApplication.sendEvent(self.window, QEvent(QEvent.Type.WindowDeactivate))
             QCoreApplication.sendEvent(self.window, QEvent(QEvent.Type.WindowActivate))
-            responses = []
-            worker = threading.Thread(target=lambda: responses.append(
-                query_endpoint(self.window._diagnostics.path, "snapshot")))
-            worker.start()
-            wait_until(lambda: not worker.is_alive())
-            worker.join()
-            self.assertTrue(responses[0]["ok"])
-            self.assertTrue(responses[0]["data"]["window"]["maximized"])
+            snapshot = self.diagnostic_snapshot()
+            observed_window = snapshot["window"]
+            self.assertTrue(observed_window["maximized"])
+            self.assertTrue(observed_window["native"]["available"])
+            self.assertEqual(observed_window["native"]["size"], {
+                "width": self.window.windowHandle().width(),
+                "height": self.window.windowHandle().height(),
+            })
+            self.assertEqual(set(observed_window["native"]["frame_margins"]),
+                             {"left", "top", "right", "bottom"})
+            self.assertTrue(observed_window["status_bar"]["visible"])
+            self.assertTrue(observed_window["status_bar"]["within_window_client"])
+            widgets = snapshot["widgets"]
+            for name in ("status_bar", "reader_status", "about_button", "reader_view"):
+                self.assertIn(name, widgets["items"])
+                self.assertTrue(widgets["items"][name]["visible"])
+                self.assertTrue(widgets["items"][name]["updates_enabled"])
+            self.assertGreater(widgets["items"]["status_bar"]["rect_in_window"]["height"], 0)
+            self.assertIn("not desktop occlusion", widgets["visibility_scope"])
+            self.assertIsInstance(widgets["paint_events"], dict)
+            self.assertEqual(snapshot["render"]["sampling"], "passive_after_paint_event")
+            self.assertIn("last_attempt", snapshot["render"])
+            self.assertIn("last_observed", snapshot["render"])
         QTest.qWait(1600)
         self.assertEqual(states, [])
         self.assertEqual(self.window.size(), size)
@@ -294,6 +332,72 @@ class NativeWindowSurfaceTests(unittest.TestCase):
 
         self.window.showNormal()
         wait_until(lambda: not self.window.isMaximized() and self.window.size() == normal_size)
+        self.assert_stable_window()
+
+    def test_passive_native_render_diagnostics_preserve_reader_and_window(self):
+        if self.app.platformName() not in {"wayland", "wayland-egl"}:
+            self.skipTest("Native EGL surface observations require Linux Wayland")
+        self.show_window(diagnostics=True)
+        reader = self.open_document(self.first)
+        reader._set_zoom(1.3)
+        self.scroll_to(reader, 900)
+        QTest.qWait(300)
+        handle = self.window.windowHandle()
+        native_id = int(self.window.internalWinId())
+        state, geometry = self.window.windowState(), self.window.geometry()
+        zoom, scroll = reader.view.zoomFactor(), javascript(reader, "window.scrollY")
+        states = []
+        handle.windowStateChanged.connect(states.append)
+
+        # Snapshot requests only read cached render observations. The initial
+        # show/open/scroll above provide normal paints; no test-only render is
+        # requested to manufacture a usable current GL context.
+        deadline = time.monotonic() + 5
+        snapshot = self.diagnostic_snapshot()
+        while snapshot["render"]["last_observed"] is None and time.monotonic() < deadline:
+            QTest.qWait(50)
+            snapshot = self.diagnostic_snapshot()
+        observation = snapshot["render"]["last_observed"]
+        if observation is None:
+            attempt = snapshot["render"]["last_attempt"]
+            if attempt is None and not handle.isExposed():
+                self.skipTest("Window is not exposed; no natural native paint was observed")
+            if attempt is not None and attempt.get("reason") in {
+                "requires_linux_wayland", "egl_library_unavailable", "no_current_context",
+                "current_context_targets_another_surface", "no_current_egl_display",
+                "no_current_egl_draw_surface",
+            }:
+                self.skipTest(f"Passive native EGL observation unavailable: {attempt['reason']}")
+            self.fail(f"Natural paints produced no native EGL observation: {attempt!r}")
+
+        self.assertEqual(observation["status"], "ok")
+        self.assertTrue(observation["current_context_present"])
+        self.assertTrue(observation["context_surface_matches_window"])
+        self.assertGreaterEqual(observation["age_seconds"], 0)
+        self.assertIn("does not measure the Qt content framebuffer", observation["scope"])
+        margins = handle.frameMargins()
+        expected = (handle.size() + QSize(margins.left() + margins.right(),
+                                          margins.top() + margins.bottom())) * handle.devicePixelRatio()
+        expected_size = {"width": expected.width(), "height": expected.height()}
+        self.assertEqual(observation["window"]["expected_surface_size_physical"], expected_size)
+        self.assertEqual(observation["egl_surface_size_physical"], expected_size)
+        self.assertTrue(observation["matches_expected_surface_size"])
+        self.assertGreater(observation["egl_surface_size_physical"]["width"], 0)
+        self.assertGreater(observation["egl_surface_size_physical"]["height"], 0)
+
+        for _ in range(2):
+            snapshot = self.diagnostic_snapshot()
+            self.assertEqual(snapshot["process"]["pid"], os.getpid())
+            self.assertEqual(snapshot["window"]["native_id"], native_id)
+            self.assertEqual(snapshot["window"]["state"], state.value)
+            current = next(item for item in snapshot["readers"] if item["current"])
+            self.assertAlmostEqual(current["zoom"], zoom)
+            self.assertAlmostEqual(current["css_scroll"]["y"], scroll, delta=5)
+        self.assertEqual(states, [])
+        self.assertEqual(self.window.windowState(), state)
+        self.assertEqual(self.window.geometry(), geometry)
+        self.assertAlmostEqual(reader.view.zoomFactor(), zoom)
+        self.assertAlmostEqual(javascript(reader, "window.scrollY"), scroll, delta=5)
         self.assert_stable_window()
 
     def test_confirmed_dock_overflow_repair_preserves_native_reader(self):

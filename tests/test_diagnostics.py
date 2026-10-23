@@ -4,6 +4,7 @@ import json
 import os
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+from contextlib import ExitStack
 from pathlib import Path
 import socket
 import stat
@@ -15,14 +16,16 @@ import time
 import unittest
 from unittest.mock import patch
 
-from PySide6.QtCore import QCoreApplication, QEvent, QSettings, Qt
+from PySide6.QtCore import QCoreApplication, QEvent, QRect, QSettings, Qt
+from PySide6.QtGui import QPaintEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
 from markdown_finder import __version__
 from markdown_finder.app import FinderWindow, configure_application
 from markdown_finder.diagnostics import (
-    DiagnosticInterface, EVENT_LIMIT, MAX_REQUEST_BYTES, query_endpoint, query_running, running_instances,
+    DiagnosticInterface, EVENT_LIMIT, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES,
+    query_endpoint, query_running, running_instances,
 )
 
 
@@ -135,6 +138,124 @@ class DiagnosticTests(unittest.TestCase):
         self.assertEqual(states, [])
         self.assertEqual(self.window.size(), size)
 
+    def test_snapshot_distinguishes_hidden_status_bar_from_visible_layout(self):
+        bar = self.window.statusBar()
+        shown = self.request("snapshot")["data"]
+        self.assertTrue(shown["window"]["status_bar"]["visible"])
+        self.assertFalse(shown["widgets"]["items"]["status_bar"]["hidden"])
+        bar.hide()
+        hidden = self.request("snapshot")["data"]
+        state = hidden["widgets"]["items"]["status_bar"]
+        self.assertTrue(state["hidden"])
+        self.assertFalse(state["visible"])
+        self.assertFalse(state["visible_to_window"])
+        self.assertTrue(state["visible_region"]["empty"])
+        wait_until(lambda: any("status_bar.Hide" in event.get("changes", {})
+                              for event in self.request("events")["data"]))
+        bar.show()
+        bar.showMessage("暫時狀態")
+        restored = self.request("snapshot")["data"]
+        self.assertTrue(restored["widgets"]["items"]["status_bar"]["visible"])
+        self.assertEqual(restored["widgets"]["items"]["status_bar"]["current_message"], "暫時狀態")
+
+    def test_native_margins_are_independent_of_widget_frame_cache(self):
+        geometry = self.window.geometry()
+        stale_frame = geometry.adjusted(-11, -49, 11, 11)
+        handle = self.window.windowHandle()
+        with patch.object(self.window, "frameGeometry", return_value=stale_frame):
+            data = self.interface._snapshot()
+        native = data["window"]["native"]
+        self.assertTrue(native["available"])
+        self.assertEqual(native["frame_margins"]["top"], handle.frameMargins().top())
+        self.assertFalse(native["widget_frame_matches_native_margins"])
+        self.assertEqual(data["window"]["frame_geometry"]["height"], stale_frame.height())
+        self.assertEqual(native["widget_frame_from_native_margins"]["height"],
+                         geometry.height() + handle.frameMargins().top() + handle.frameMargins().bottom())
+
+    def test_snapshot_never_creates_or_repaints_a_native_window(self):
+        forbidden = ("winId", "repaint", "update", "grab", "activateWindow", "raise_")
+        with patch.object(self.window, "windowHandle", return_value=None), \
+                patch("markdown_finder.diagnostics.capture_native_render_state") as render:
+            patches = [patch.object(self.window, name, side_effect=AssertionError(name))
+                       for name in forbidden]
+            with ExitStack() as stack:
+                methods = [stack.enter_context(item) for item in patches]
+                data = self.interface._snapshot()
+                self.assertFalse(data["window"]["native"]["available"])
+                self.assertEqual(data["window"]["native"]["reason"], "no_native_window")
+                render.assert_not_called()
+                for method in methods:
+                    method.assert_not_called()
+
+    def test_paint_storm_is_coalesced_and_does_not_fill_event_history(self):
+        QApplication.processEvents()
+        events = len(self.request("events")["data"])
+        count = self.interface._paint_events.get("window", {}).get("count", 0)
+        self.interface._last_render_attempt_at = float("-inf")
+        event = QPaintEvent(QRect(0, 0, 80, 30))
+        with patch("markdown_finder.diagnostics.capture_native_render_state",
+                   return_value={"status": "unavailable", "reason": "no_current_context"}) as render:
+            for _ in range(1000):
+                self.interface.eventFilter(self.window, event)
+            self.assertEqual(len(query_endpoint(self.interface.path, "events")["data"]), events)
+            self.assertEqual(self.interface._paint_events["window"]["count"], count + 1000)
+            self.interface._visual_timer.stop()
+            self.interface._capture_visual_state()
+            render.assert_called_once_with(self.window)
+        self.assertEqual(self.interface._render_snapshot()["last_attempt"]["reason"], "no_current_context")
+        self.assertEqual(self.interface._paint_events["window"]["phase"], "before_dispatch")
+
+    def test_layout_requests_keep_counters_without_displacing_resume_history(self):
+        QApplication.processEvents()
+        before = query_endpoint(self.interface.path, "events")["data"]
+        count = self.interface._layout_events.get("status_bar", {}).get("count", 0)
+        event = QEvent(QEvent.Type.LayoutRequest)
+        for _ in range(60):
+            self.interface.eventFilter(self.window.statusBar(), event)
+            self.interface._visual_timer.stop()
+            self.interface._capture_visual_state()
+        after = query_endpoint(self.interface.path, "events")["data"]
+        self.assertEqual(before, after)
+        self.assertEqual(self.interface._layout_events["status_bar"]["count"], count + 60)
+
+    def test_unavailable_render_attempt_retains_timestamped_last_observation(self):
+        observed = {"status": "ok", "egl_surface_size_physical": {"width": 100, "height": 100}}
+        unavailable = {"status": "unavailable", "reason": "no_current_context"}
+        with patch("markdown_finder.diagnostics.capture_native_render_state",
+                   side_effect=[observed, unavailable]):
+            for _ in range(2):
+                self.interface._paint_pending = True
+                self.interface._capture_visual_state()
+        render = self.interface._render_snapshot()
+        self.assertEqual(render["last_attempt"]["reason"], "no_current_context")
+        self.assertEqual(render["last_observed"]["egl_surface_size_physical"]["height"], 100)
+        self.assertIn("elapsed_ms", render["last_observed"])
+        self.assertIn("age_seconds", render["last_observed"])
+        self.interface._gui_timeout = 0.05
+        cached_age = self.interface._last_visual_state["render"]["last_observed"]["age_seconds"]
+        timeout = query_endpoint(self.interface.path, "snapshot")
+        self.assertEqual(timeout["error"], "gui_timeout")
+        self.assertGreaterEqual(timeout["last_visual_state"]["render"]["last_observed"]["age_seconds"], 0.04)
+        self.assertEqual(self.interface._last_visual_state["render"]["last_observed"]["age_seconds"], cached_age)
+
+    def test_widget_watches_follow_reader_switch_and_close(self):
+        paths = [self.root / f"fixture-{index}.md" for index in range(2)]
+        for path in paths:
+            path.write_text("# Fixture\n\nText", encoding="utf-8")
+        first = self.window.open_document(paths[0])
+        wait_until(lambda: first.loaded)
+        second = self.window.open_document(paths[1])
+        wait_until(lambda: second.loaded)
+        self.assertNotIn(first.view, self.interface._watched_widgets)
+        self.assertEqual(self.interface._watched_widgets[second.view], "reader_view")
+        self.window.close_document_tab(self.window.tabs.indexOf(second))
+        wait_until(lambda: self.window.current_reader() is first)
+        self.assertNotIn(second.view, self.interface._watched_widgets)
+        data = self.request("snapshot")["data"]
+        self.assertIn("reader_view", data["widgets"]["items"])
+        self.assertTrue(data["widgets"]["items"]["status_bar"]["within_window_client"])
+        self.assertEqual(data["widgets"]["reader_view_status_bar_geometric_overlap"]["height"], 0)
+
     def test_owner_permissions_discovery_and_stale_endpoint(self):
         self.assertEqual(stat.S_IMODE(self.interface.directory.stat().st_mode), 0o700)
         self.assertEqual(stat.S_IMODE(self.interface.path.stat().st_mode), 0o600)
@@ -177,6 +298,10 @@ class DiagnosticTests(unittest.TestCase):
         self.assertEqual(response["error"], "gui_timeout")
         self.assertTrue(response["threads"])
         self.assertIn("window", response["last_event"])
+        self.assertIn("widgets", response["last_visual_state"])
+        self.assertIn("native", response["last_visual_state"]["window"])
+        self.assertIn("render", response["last_visual_state"])
+        self.assertGreaterEqual(response["last_visual_state_age_seconds"], 0)
         # An expired queued request is discarded when the event loop resumes.
         with patch.object(self.interface, "_snapshot", wraps=self.interface._snapshot) as snapshot:
             QApplication.processEvents()
@@ -190,6 +315,9 @@ class DiagnosticTests(unittest.TestCase):
         self.assertEqual(events[-1]["event"], "WindowActivate")
         self.assertGreater(events[0]["sequence"], 1)
         self.assertEqual(events[-1]["window"]["state"], self.window.windowState().value)
+        response = self.request("snapshot")
+        self.assertTrue(response["ok"])
+        self.assertLess(len(json.dumps(response, ensure_ascii=False).encode()), MAX_RESPONSE_BYTES)
 
     def test_close_removes_endpoint_and_stops_diagnostic_thread(self):
         self.window.close()

@@ -9,6 +9,7 @@ from __future__ import annotations
 from collections import deque
 from datetime import datetime, timezone
 import json
+import math
 import os
 from pathlib import Path
 import socket
@@ -19,9 +20,10 @@ import threading
 import time
 import traceback
 
-from PySide6.QtCore import QObject, QEvent, Qt, Signal, SLOT, Slot, qVersion
-from PySide6.QtWidgets import QApplication
+from PySide6.QtCore import QObject, QEvent, QPoint, QRect, Qt, QTimer, Signal, SLOT, Slot, qVersion
+from PySide6.QtWidgets import QApplication, QStatusBar
 
+from .render_diagnostics import capture_native_render_state
 from .window_geometry import _SLEEP_SIGNAL
 
 
@@ -118,6 +120,19 @@ def _size(size) -> dict:
     return {"width": size.width(), "height": size.height()}
 
 
+def _margins(margins) -> dict:
+    return {name: getattr(margins, name)() for name in ("left", "top", "right", "bottom")}
+
+
+def _age_render_state(state, elapsed_ms):
+    result = dict(state)
+    for name in ("last_attempt", "last_observed"):
+        sample = state.get(name)
+        result[name] = ({**sample, "age_seconds": round(
+            max(0, elapsed_ms - sample["elapsed_ms"]) / 1000, 3)} if sample is not None else None)
+    return result
+
+
 def _thread_stacks() -> list[dict]:
     names = {thread.ident: thread.name for thread in threading.enumerate()}
     return [
@@ -147,6 +162,19 @@ class DiagnosticInterface(QObject):
         self._watched_screens = set()
         self._gui_timeout = gui_timeout
         self._sleep_connection = None
+        self._status_bar = window.findChild(QStatusBar)
+        self._watched_widgets = {}
+        self._paint_events = {}
+        self._layout_events = {}
+        self._widget_changes = {}
+        self._render_attempt = None
+        self._render_observed = None
+        self._last_render_attempt_at = float("-inf")
+        self._paint_pending = False
+        self._last_visual_state = None
+        self._visual_timer = QTimer(self)
+        self._visual_timer.setSingleShot(True)
+        self._visual_timer.timeout.connect(self._capture_visual_state)
         app = QApplication.instance()
         self.identity = {
             "application": app.applicationName(), "version": app.applicationVersion(),
@@ -174,6 +202,8 @@ class DiagnosticInterface(QObject):
             raise
         self._snapshot_requested.connect(self._answer_snapshot, Qt.ConnectionType.QueuedConnection)
         window.installEventFilter(self)
+        window.tabs.currentChanged.connect(self._reader_changed)
+        self._sync_widget_watches()
         app.applicationStateChanged.connect(self._application_changed)
         app.screenAdded.connect(self._screen_added)
         app.screenRemoved.connect(self._desktop_changed)
@@ -189,6 +219,97 @@ class DiagnosticInterface(QObject):
         self._record("interface_started")
         self._thread = threading.Thread(target=self._serve, name="reader-diagnostics", daemon=True)
         self._thread.start()
+        self._schedule_visual_state()
+
+    def _widget_targets(self):
+        window = self.window
+        targets = {
+            "status_bar": self._status_bar,
+            "reader_status": window.reader_status,
+            "about_button": window.about_button,
+            "tabs": window.tabs,
+            "tab_bar": window.tabs.tabBar(),
+        }
+        reader = window.current_reader()
+        if reader is not None:
+            targets.update(reader=reader, reader_view=reader.view, outline=reader.outline)
+        return {name: widget for name, widget in targets.items() if widget is not None}
+
+    def _sync_widget_watches(self):
+        targets = self._widget_targets()
+        for widget, name in list(self._watched_widgets.items()):
+            if targets.get(name) is not widget:
+                try:
+                    widget.removeEventFilter(self)
+                except RuntimeError:  # The previous reader may already have been deleted.
+                    pass
+                self._watched_widgets.pop(widget, None)
+                self._paint_events.pop(name, None)
+                self._layout_events.pop(name, None)
+        for name, widget in targets.items():
+            if widget not in self._watched_widgets:
+                self._watched_widgets[widget] = name
+                widget.installEventFilter(self)
+
+    def _reader_changed(self, *args):
+        if not self._closed:
+            self._sync_widget_watches()
+            self._widget_changes["current_reader"] = 1
+            self._schedule_visual_state()
+
+    def _schedule_visual_state(self):
+        if not self._closed and not self._visual_timer.isActive():
+            self._visual_timer.start(0)
+
+    def _note_paint(self, name, event):
+        previous = self._paint_events.get(name, {})
+        self._paint_events[name] = {
+            "count": previous.get("count", 0) + 1,
+            "last_elapsed_ms": round((time.monotonic() - self._started) * 1000),
+            "last_region_bounds": _rect(event.region().boundingRect()),
+            "phase": "before_dispatch",
+        }
+        # Coalesce normal paints and limit native queries to four per second.
+        # Do not request another paint or keep a polling timer alive.
+        if time.monotonic() - self._last_render_attempt_at >= 0.25:
+            self._paint_pending = True
+            self._schedule_visual_state()
+
+    def _render_snapshot(self):
+        return _age_render_state({
+            "sampling": "passive_after_paint_event",
+            "last_attempt": self._render_attempt,
+            "last_observed": self._render_observed,
+            "environment": {name: os.environ.get(name) for name in (
+                "QT_WAYLAND_DISABLE_RESIZECHECK", "QT_QPA_PLATFORM", "QT_OPENGL", "QSG_RHI_BACKEND",
+            )},
+        }, (time.monotonic() - self._started) * 1000)
+
+    def _capture_visual_state(self):
+        if self._closed:
+            return
+        if self._paint_pending:
+            self._paint_pending = False
+            self._last_render_attempt_at = time.monotonic()
+            sample = {
+                **capture_native_render_state(self.window),
+                "elapsed_ms": round((self._last_render_attempt_at - self._started) * 1000),
+                "phase": "after_event_loop",
+            }
+            self._render_attempt = sample
+            if sample.get("status") == "ok":
+                self._render_observed = sample
+        changes, self._widget_changes = self._widget_changes, {}
+        if changes:
+            self._record("widget_changes", {"changes": changes, "phase": "after_event_loop"})
+        # Replace this plain-data value atomically; the socket thread never reads Qt.
+        cached = {
+            "elapsed_ms": round((time.monotonic() - self._started) * 1000),
+            "window": self._window_snapshot(), "widgets": self._widgets_snapshot(),
+            "render": self._render_snapshot(),
+        }
+        with self._lock:
+            self._last_visual_state = cached
 
     def _watch_screen(self, screen):
         if screen in self._watched_screens:
@@ -204,16 +325,35 @@ class DiagnosticInterface(QObject):
 
     def _desktop_changed(self, *args):
         self._record("desktop_changed")
+        self._schedule_visual_state()
 
     def _application_changed(self, state):
         self._record("application_state", {"application_state": state.name})
+        self._schedule_visual_state()
 
     @Slot(bool)
     def _prepare_for_sleep(self, sleeping):
         self._record("prepare_for_sleep", {"sleeping": sleeping})
+        self._schedule_visual_state()
 
     def eventFilter(self, watched, event):
-        if not self._closed and watched is self.window and event.type() in {
+        if self._closed:
+            return False
+        kind = event.type()
+        name = "window" if watched is self.window else self._watched_widgets.get(watched)
+        if name is not None and kind == QEvent.Type.Paint:
+            self._note_paint(name, event)
+        elif name is not None and kind == QEvent.Type.LayoutRequest:
+            # Status text can trigger these every frame. Retain counters without
+            # displacing the useful resume/hide/resize history in the ring.
+            previous = self._layout_events.get(name, {})
+            self._layout_events[name] = {
+                "count": previous.get("count", 0) + 1,
+                "last_elapsed_ms": round((time.monotonic() - self._started) * 1000),
+                "phase": "before_dispatch",
+            }
+            self._schedule_visual_state()
+        if watched is self.window and kind in {
             QEvent.Type.Show, QEvent.Type.Hide, QEvent.Type.Move, QEvent.Type.Resize,
             QEvent.Type.WindowActivate, QEvent.Type.WindowDeactivate,
             QEvent.Type.WindowStateChange, QEvent.Type.ScreenChangeInternal, QEvent.Type.Close,
@@ -221,8 +361,79 @@ class DiagnosticInterface(QObject):
             extra = {"spontaneous": event.spontaneous()}
             if event.type() == QEvent.Type.WindowStateChange:
                 extra["old_state"] = event.oldState().value
+            extra["phase"] = "before_dispatch"
             self._record(event.type().name, extra)
+            self._schedule_visual_state()
+        elif name is not None and watched is not self.window and kind in {
+            QEvent.Type.Show, QEvent.Type.Hide, QEvent.Type.Resize, QEvent.Type.Move,
+            QEvent.Type.ZOrderChange, QEvent.Type.ParentChange,
+        }:
+            key = f"{name}.{kind.name}"
+            self._widget_changes[key] = self._widget_changes.get(key, 0) + 1
+            self._schedule_visual_state()
         return False
+
+    def _native_snapshot(self):
+        window = self.window
+        handle = window.windowHandle()  # Never call winId(): it can create a surface.
+        if handle is None:
+            return {"available": False, "reason": "no_native_window"}
+        margins = handle.frameMargins()
+        derived = window.geometry().marginsAdded(margins)
+        return {
+            "available": True, "geometry": _rect(handle.geometry()),
+            "size": _size(handle.size()), "frame_geometry": _rect(handle.frameGeometry()),
+            "frame_margins": _margins(margins), "state": handle.windowStates().value,
+            "surface_type": handle.surfaceType().name, "exposed": handle.isExposed(),
+            "visible": handle.isVisible(), "device_pixel_ratio": handle.devicePixelRatio(),
+            "widget_frame_from_native_margins": _rect(derived),
+            "widget_frame_matches_native_margins": window.frameGeometry() == derived,
+            "coordinate_scope": "Qt logical coordinates; Wayland global positions may be unavailable",
+        }
+
+    def _widget_snapshot(self, widget, *, details=True):
+        if widget is None:
+            return None
+        local = widget.rect()
+        mapped = local.translated(widget.mapTo(self.window, QPoint()))
+        result = {
+            "geometry": _rect(widget.geometry()), "rect_in_window": _rect(mapped),
+            "visible": widget.isVisible(), "hidden": widget.isHidden(),
+            "visible_to_window": widget.isVisibleTo(self.window),
+            "updates_enabled": widget.updatesEnabled(),
+            "within_window_client": self.window.rect().contains(mapped),
+        }
+        if details:
+            region = widget.visibleRegion()
+            result.update(
+                object_name=widget.objectName(), class_name=widget.metaObject().className(),
+                contents_rect=_rect(widget.contentsRect()), minimum_size=_size(widget.minimumSize()),
+                visible_region={"empty": region.isEmpty(), "bounds": _rect(region.boundingRect())},
+            )
+            if widget is self.window.reader_status or widget is self.window.about_button:
+                # Keep event payloads bounded even for an unusually long document path.
+                text = widget.text()
+                result.update(text=text[:512], text_truncated=len(text) > 512)
+            if widget is self._status_bar:
+                message = widget.currentMessage()
+                result.update(current_message=message[:512], message_truncated=len(message) > 512)
+        return result
+
+    def _widgets_snapshot(self):
+        targets = self._widget_targets()
+        widgets = {name: self._widget_snapshot(widget) for name, widget in targets.items()}
+        view = widgets.get("reader_view")
+        status = widgets.get("status_bar")
+        overlap = None
+        if view is not None and status is not None:
+            overlap = _rect(QRect(*view["rect_in_window"].values()).intersected(
+                QRect(*status["rect_in_window"].values())))
+        return {
+            "items": widgets, "reader_view_status_bar_geometric_overlap": overlap,
+            "paint_events": {name: dict(data) for name, data in self._paint_events.items()},
+            "layout_events": {name: dict(data) for name, data in self._layout_events.items()},
+            "visibility_scope": "Qt widget layout and approximate visible regions; not desktop occlusion or displayed pixels",
+        }
 
     def _window_snapshot(self) -> dict:
         window = self.window
@@ -235,6 +446,8 @@ class DiagnosticInterface(QObject):
             "active": window.isActiveWindow(), "visible": window.isVisible(),
             "maximized": window.isMaximized(), "fullscreen": window.isFullScreen(),
             "minimized": window.isMinimized(), "native_id": int(window.internalWinId()),
+            "native": self._native_snapshot(),
+            "status_bar": self._widget_snapshot(self._status_bar, details=False),
             "guard": {
                 "stopped": guard._stopped, "remaximizing": guard._remaximizing,
                 "maximized_intent": guard._maximized, "refresh_maximized": guard._refresh_maximized,
@@ -242,6 +455,8 @@ class DiagnosticInterface(QObject):
                 "normal_geometry": _rect(guard._normal_geometry),
                 "resume_signal_connected": guard._sleep_connection is not None,
                 "desktop_work_area": guard._work_area_probe.snapshot(window.screen()),
+                "last_repair_age_seconds": round(max(0, time.monotonic() - guard._last_repair_at), 3)
+                if math.isfinite(guard._last_repair_at) else None,
                 "timers": {
                     name: {"active": timer.isActive(), "remaining_ms": timer.remainingTime()}
                     for name, timer in (("check", guard._check_timer), ("retry", guard._retry_timer),
@@ -284,6 +499,7 @@ class DiagnosticInterface(QObject):
             "process": self.identity, "time": datetime.now(timezone.utc).isoformat(),
             "uptime_seconds": round(time.monotonic() - self._started, 3),
             "application_state": app.applicationState().name, "window": self._window_snapshot(),
+            "widgets": self._widgets_snapshot(), "render": self._render_snapshot(),
             "screens": [{"name": screen.name(), "geometry": _rect(screen.geometry()),
                          "available_geometry": _rect(screen.availableGeometry()),
                          "device_pixel_ratio": screen.devicePixelRatio(),
@@ -331,9 +547,16 @@ class DiagnosticInterface(QObject):
         with self._lock:
             self._pending = None
             last_event = self._events[-1] if self._events else None
+            last_visual_state = self._last_visual_state
         if not answered:
             pending["done"].set()
+            if last_visual_state is not None:
+                last_visual_state = {**last_visual_state, "render": _age_render_state(
+                    last_visual_state["render"], (time.monotonic() - self._started) * 1000)}
             return {"ok": False, "error": "gui_timeout", "last_event": last_event,
+                    "last_visual_state": last_visual_state,
+                    "last_visual_state_age_seconds": round(max(0, (time.monotonic() - self._started)
+                        - last_visual_state["elapsed_ms"] / 1000), 3) if last_visual_state else None,
                     "threads": _thread_stacks()}
         return pending["response"]
 
@@ -379,6 +602,7 @@ class DiagnosticInterface(QObject):
         if self._closed:
             return
         self._closed = True
+        self._visual_timer.stop()
         self._stopping.set()
         self._listener.close()
         with self._lock:
