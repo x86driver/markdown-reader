@@ -7,11 +7,11 @@ from pathlib import Path
 import tempfile
 import time
 import unittest
-from unittest.mock import PropertyMock, patch
+from unittest.mock import Mock, PropertyMock, patch
 
-from PySide6.QtCore import QCoreApplication, QEvent, QObject, QRect, QSettings, QSize, Qt, Signal
+from PySide6.QtCore import QCoreApplication, QEvent, QMargins, QObject, QRect, QSettings, QSize, Qt, Signal
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QMainWindow
+from PySide6.QtWidgets import QApplication, QLabel, QMainWindow, QTreeWidget
 
 from markdown_finder.app import FinderWindow, configure_application
 from markdown_finder.window_geometry import WindowGeometryGuard
@@ -156,7 +156,8 @@ class WindowGeometryTests(unittest.TestCase):
         QTest.qWait(450)
         native_id = int(self.window.winId())
         with patch.object(self.guard._work_area_probe, "area", return_value=QRect(0, 32, 1920, 982)), \
-                patch.object(self.window, "frameGeometry", return_value=QRect(0, -38, 1920, 1048)), \
+                patch.object(self.window, "geometry", return_value=QRect(0, 0, 1920, 1010)), \
+                patch.object(self.window.windowHandle(), "frameMargins", return_value=QMargins(0, 38, 0, 0)), \
                 patch.object(self.window, "setWindowState", wraps=self.window.setWindowState) as change:
             QCoreApplication.sendEvent(self.window, QEvent(QEvent.Type.WindowActivate))
             QTest.qWait(650)
@@ -172,13 +173,272 @@ class WindowGeometryTests(unittest.TestCase):
         self.window.showMaximized()
         QTest.qWait(450)
         with patch.object(self.guard._work_area_probe, "area", return_value=QRect(0, 32, 1920, 982)), \
-                patch.object(self.window, "frameGeometry", return_value=QRect(0, -38, 1920, 982)), \
+                patch.object(self.window, "geometry", return_value=QRect(0, 0, 1920, 944)), \
+                patch.object(self.window, "frameGeometry", return_value=QRect(-11, -49, 1942, 1004)), \
+                patch.object(self.window.windowHandle(), "frameMargins", return_value=QMargins(0, 38, 0, 0)), \
                 patch.object(self.window, "setWindowState", wraps=self.window.setWindowState) as change:
             self.guard._prepare_for_sleep(False)
             QCoreApplication.sendEvent(self.window, QEvent(QEvent.Type.WindowActivate))
             self.app.applicationStateChanged.emit(Qt.ApplicationState.ApplicationActive)
             QTest.qWait(1600)
             change.assert_not_called()
+
+    def test_native_zero_margins_are_valid_and_absent_handle_falls_back_without_creation(self):
+        geometry = self.window.geometry()
+        cached_frame = geometry.adjusted(-11, -49, 11, 11)
+        with patch.object(self.window, "frameGeometry", return_value=cached_frame), \
+                patch.object(self.window.windowHandle(), "frameMargins", return_value=QMargins()):
+            self.assertEqual(self.guard._native_frame(), (geometry, (0, 0)))
+        with patch.object(self.window, "windowHandle", return_value=None), \
+                patch.object(self.window, "frameGeometry", return_value=cached_frame), \
+                patch.object(self.window, "winId", side_effect=AssertionError("Created native window")):
+            self.assertEqual(self.guard._native_frame(), (cached_frame, (22, 60)))
+
+    def test_late_normal_configure_preserves_geometry_until_native_maximize_ack(self):
+        saved = self.guard._normal_geometry
+        handle = self.window.windowHandle()
+        # Feed native acknowledgements explicitly, without the offscreen QPA's
+        # automatically queued state report racing the controlled sequence.
+        handle.removeEventFilter(self.guard)
+        self.guard._maximized = True
+        self.guard._remaximizing = True
+        self.guard._normal_acknowledged = True
+        with patch.object(QApplication, "platformName", return_value="wayland"):
+            self.guard._finish_maximize()
+        self.assertTrue(self.window.isMaximized())
+        self.assertTrue(self.guard._remaximizing)
+        self.assertTrue(self.guard._maximizing_requested)
+
+        # An older fullscreen -> normal configure can arrive after the app
+        # has already requested maximize. Neither it nor its resize is user
+        # intent, and both must remain inside the owned repair.
+        late_normal = Mock()
+        late_normal.type.return_value = QEvent.Type.WindowStateChange
+        late_normal.spontaneous.return_value = True
+        late_normal.oldState.return_value = Qt.WindowState.WindowFullScreen
+        with patch.object(self.window, "windowState", return_value=Qt.WindowState.WindowNoState), \
+                patch.object(self.window, "geometry", return_value=QRect(0, 0, 1920, 1042)):
+            self.guard.eventFilter(self.window, late_normal)
+            self.guard._remember_normal_geometry()
+        self.assertEqual(self.guard._normal_geometry, saved)
+        self.assertTrue(self.guard._maximized)
+
+        event = Mock()
+        event.type.return_value = QEvent.Type.WindowStateChange
+        event.spontaneous.return_value = True
+        with patch.object(handle, "windowStates", return_value=Qt.WindowState.WindowNoState):
+            self.guard.eventFilter(handle, event)
+        self.assertFalse(self.guard._maximize_acknowledged)
+        QTest.qWait(100)
+        self.assertTrue(self.guard._remaximizing)
+
+        with patch.object(handle, "windowStates", return_value=Qt.WindowState.WindowMaximized):
+            event.spontaneous.return_value = False
+            self.guard.eventFilter(handle, event)
+            self.assertFalse(self.guard._maximize_acknowledged)
+            event.spontaneous.return_value = True
+            self.guard.eventFilter(handle, event)
+        self.assertTrue(self.guard._remaximizing)  # Native dispatch is not finished yet.
+        QTest.qWait(100)
+        self.assertFalse(self.guard._remaximizing)
+        self.assertFalse(self.guard._maximizing_requested)
+        self.assertEqual(self.guard._normal_geometry, saved)
+        handle.installEventFilter(self.guard)
+        self.window.showNormal()
+        wait_until(lambda: self.window.geometry().size() == saved.size())
+
+    def test_explicit_normal_or_minimize_cancels_owned_maximize_without_reopening(self):
+        saved = self.guard._normal_geometry
+        for minimize in (False, True):
+            with self.subTest(minimize=minimize):
+                self.guard._maximized = True
+                self.guard._remaximizing = True
+                self.guard._normal_acknowledged = True
+                with patch.object(QApplication, "platformName", return_value="wayland"):
+                    self.guard._finish_maximize()
+                self.assertTrue(self.guard._maximizing_requested)
+                if minimize:
+                    self.window.showMinimized()
+                else:
+                    self.window.showNormal()
+                self.assertFalse(self.guard._maximizing_requested)
+                self.assertFalse(self.guard._remaximizing)
+                QTest.qWait(250)
+                self.assertEqual(self.window.isMinimized(), minimize)
+                if not minimize:
+                    self.assertFalse(self.window.isMaximized())
+                self.assertEqual(self.guard._normal_geometry, saved)
+                self.window.showNormal()
+                wait_until(lambda: self.window.size() == saved.size())
+
+    def test_slow_normal_ack_restarts_maximize_only_after_native_normal_applies(self):
+        saved = self.guard._normal_geometry
+        handle = self.window.windowHandle()
+        handle.removeEventFilter(self.guard)
+        self.guard._maximized = True
+        self.guard._remaximizing = True
+        self.guard._normal_acknowledged = False
+        self.guard._maximize_timer.start()
+        event = Mock()
+        event.type.return_value = QEvent.Type.WindowStateChange
+        event.spontaneous.return_value = True
+        with patch.object(QApplication, "platformName", return_value="wayland"), \
+                patch.object(self.window, "setWindowState", wraps=self.window.setWindowState) as state:
+            # The original 100 ms expires before the normal configure. A
+            # premature maximize could otherwise be discarded by xdg-shell.
+            QTest.qWait(180)
+            state.assert_not_called()
+            self.assertTrue(self.guard._remaximizing)
+            self.assertFalse(self.guard._maximizing_requested)
+            self.assertFalse(self.guard._maximize_timer.isActive())
+            with patch.object(handle, "windowStates", return_value=Qt.WindowState.WindowNoState):
+                self.guard.eventFilter(handle, event)
+            state.assert_not_called()  # Do not reenter native configure dispatch.
+            QTest.qWait(180)
+            state.assert_called_once()
+            self.assertTrue(state.call_args.args[0] & Qt.WindowState.WindowMaximized)
+            self.assertTrue(self.guard._maximizing_requested)
+            self.assertEqual(self.guard._normal_geometry, saved)
+            with patch.object(handle, "windowStates", return_value=Qt.WindowState.WindowMaximized):
+                self.guard.eventFilter(handle, event)
+            QTest.qWait(100)
+        self.assertFalse(self.guard._remaximizing)
+        self.assertFalse(self.guard._maximizing_requested)
+        self.assertEqual(self.guard._normal_geometry, saved)
+        handle.installEventFilter(self.guard)
+
+    def test_optimistic_maximize_waits_for_native_state_before_bounds_repair(self):
+        handle = self.window.windowHandle()
+        handle.removeEventFilter(self.guard)
+        self.guard._native_window_state = Qt.WindowState.WindowNoState
+        self.window.showMaximized()
+        event = Mock()
+        event.type.return_value = QEvent.Type.WindowStateChange
+        event.spontaneous.return_value = True
+        with patch.object(QApplication, "platformName", return_value="wayland"), \
+                patch.object(self.guard._work_area_probe, "area", return_value=QRect(0, 32, 1920, 982)), \
+                patch.object(self.window, "geometry", return_value=QRect(0, 0, 1920, 1010)), \
+                patch.object(handle, "frameMargins", return_value=QMargins(0, 38, 0, 0)), \
+                patch.object(self.window, "setWindowState", wraps=self.window.setWindowState) as state:
+            self.guard._recover()
+            state.assert_not_called()
+            self.assertFalse(self.guard._remaximizing)
+            with patch.object(handle, "windowStates", return_value=Qt.WindowState.WindowMaximized):
+                self.guard.eventFilter(handle, event)
+            self.guard._recover()
+            state.assert_called_once()
+            self.assertFalse(state.call_args.args[0] & Qt.WindowState.WindowMaximized)
+            self.assertTrue(self.guard._remaximizing)
+        handle.installEventFilter(self.guard)
+
+    def _raster_widgets(self):
+        tree = QTreeWidget(self.window)
+        self.window.setCentralWidget(tree)
+        status = self.window.statusBar()
+        label = QLabel("Reading information", status)
+        status.addPermanentWidget(label)
+        hidden = QLabel("Hidden", self.window)
+        hidden.hide()
+        disabled = QLabel("Updates disabled", status)
+        status.addPermanentWidget(disabled)
+        disabled.setUpdatesEnabled(False)
+        QTest.qWait(150)
+        return tree.viewport(), status, label, hidden, disabled
+
+    def test_same_client_margin_change_refreshes_visible_tree_after_native_dispatch(self):
+        viewport, status, label, hidden, disabled = self._raster_widgets()
+        handle = self.window.windowHandle()
+        geometry = self.window.geometry()
+        normal_geometry = self.guard._normal_geometry
+        with patch.object(handle, "frameMargins", return_value=QMargins(11, 49, 11, 11)) as margins, \
+                patch.object(self.window, "update", wraps=self.window.update) as top_update, \
+                patch.object(viewport, "update", wraps=viewport.update) as viewport_update, \
+                patch.object(status, "update", wraps=status.update) as status_update, \
+                patch.object(label, "update", wraps=label.update) as label_update, \
+                patch.object(hidden, "update", wraps=hidden.update) as hidden_update, \
+                patch.object(disabled, "update", wraps=disabled.update) as disabled_update:
+            self.guard._paint_fingerprint = self.guard._native_paint_fingerprint()
+            self.guard.eventFilter(handle, QEvent(QEvent.Type.Expose))
+            top_update.assert_not_called()
+            # A native configure changes decoration margins after the filter.
+            margins.return_value = QMargins(0, 38, 0, 0)
+            QTest.qWait(100)
+            top_update.assert_called_once_with()
+            viewport_update.assert_called_once_with()
+            status_update.assert_called_once_with()
+            label_update.assert_called_once_with()
+            hidden_update.assert_not_called()
+            disabled_update.assert_not_called()
+            count = self.guard._repaint_count
+            for _ in range(100):
+                self.guard.eventFilter(handle, QEvent(QEvent.Type.Expose))
+            QTest.qWait(100)
+            self.assertEqual(self.guard._repaint_count, count)
+            self.assertFalse(self.guard._repaint_timer.isActive())
+        self.assertEqual(self.window.geometry(), geometry)
+        self.assertEqual(self.guard._normal_geometry, normal_geometry)
+        self.assertFalse(disabled.updatesEnabled())
+
+    def test_resume_and_retry_refresh_same_size_raster_widgets_without_state_changes(self):
+        viewport, status, _, _, _ = self._raster_widgets()
+        geometry = self.window.geometry()
+        normal_geometry = self.guard._normal_geometry
+        with patch.object(self.window, "setWindowState", wraps=self.window.setWindowState) as state, \
+                patch.object(viewport, "update", wraps=viewport.update) as viewport_update, \
+                patch.object(status, "update", wraps=status.update) as status_update:
+            self.guard._prepare_for_sleep(False)
+            viewport_update.assert_not_called()
+            QTest.qWait(1500)
+            self.assertGreaterEqual(viewport_update.call_count, 2)
+            self.assertGreaterEqual(status_update.call_count, 2)
+            state.assert_not_called()
+        self.assertEqual(self.window.geometry(), geometry)
+        self.assertEqual(self.guard._normal_geometry, normal_geometry)
+
+    def test_healthy_activation_does_not_refresh_entire_widget_tree(self):
+        self._raster_widgets()
+        count = self.guard._repaint_count
+        for _ in range(3):
+            QCoreApplication.sendEvent(self.window, QEvent(QEvent.Type.WindowActivate))
+            self.app.applicationStateChanged.emit(Qt.ApplicationState.ApplicationActive)
+        QTest.qWait(1500)
+        self.assertEqual(self.guard._repaint_count, count)
+
+    def test_minimized_and_disabled_updates_defer_refresh_without_reopening(self):
+        self.window.showMinimized()
+        QTest.qWait(100)
+        count = self.guard._repaint_count
+        self.guard._prepare_for_sleep(False)
+        QTest.qWait(150)
+        self.assertEqual(self.guard._repaint_count, count)
+        self.assertTrue(self.window.isMinimized())
+        self.assertTrue(self.guard._repaint_pending)
+        self.window.showNormal()
+        QTest.qWait(150)
+        self.window.setUpdatesEnabled(False)
+        count = self.guard._repaint_count
+        self.guard._schedule_repaint(force=True)
+        QTest.qWait(100)
+        self.assertEqual(self.guard._repaint_count, count)
+        self.assertFalse(self.window.updatesEnabled())
+        self.window.setUpdatesEnabled(True)
+        self.guard.eventFilter(self.window.windowHandle(), QEvent(QEvent.Type.Expose))
+        QTest.qWait(100)
+        self.assertGreater(self.guard._repaint_count, count)
+
+    def test_close_and_stop_cancel_pending_repaint_without_reopening(self):
+        count = self.guard._repaint_count
+        self.window.close()
+        self.guard._schedule_repaint(force=True)
+        QTest.qWait(100)
+        self.assertEqual(self.guard._repaint_count, count)
+        self.assertFalse(self.window.isVisible())
+        self.guard._schedule_repaint(force=True)
+        self.guard.stop()
+        QTest.qWait(100)
+        self.assertEqual(self.guard._repaint_count, count)
+        self.assertFalse(self.guard._repaint_timer.isActive())
+        self.assertFalse(self.guard._repaint_pending)
 
     def test_resume_waits_for_work_area_query_before_changing_window_state(self):
         self.window.showMaximized()

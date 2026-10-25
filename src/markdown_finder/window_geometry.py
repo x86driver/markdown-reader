@@ -29,6 +29,11 @@ class WindowGeometryGuard(QObject):
         self.window = window
         self._stopped = False
         self._remaximizing = False
+        self._maximizing_requested = False
+        self._maximize_acknowledged = False
+        self._normal_acknowledged = False
+        self._setting_window_state = False
+        self._native_window_state = None
         self._refresh_maximized = False
         self._retry_refresh = False
         self._maximized = window.isMaximized()
@@ -40,6 +45,14 @@ class WindowGeometryGuard(QObject):
         self._sleep_connection = None
         self._last_repair_key = None
         self._last_repair_at = float("-inf")
+        self._repaint_pending = False
+        self._paint_fingerprint = None
+        self._last_repaint_at = float("-inf")
+        self._repaint_count = 0
+        self._repaint_timer = QTimer(self)
+        self._repaint_timer.setSingleShot(True)
+        self._repaint_timer.setInterval(50)
+        self._repaint_timer.timeout.connect(self._refresh_backing_store)
         self._work_area_probe = DesktopWorkAreaProbe(self)
         self._work_area_probe.ready.connect(self._schedule_check)
         self._check_timer = QTimer(self)
@@ -75,19 +88,52 @@ class WindowGeometryGuard(QObject):
                 self._sleep_connection = bus
 
     def eventFilter(self, watched, event):
-        if self._stopped or watched is not self.window:
+        if self._stopped:
             return False
         kind = event.type()
+        if watched is self._handle:
+            if kind == QEvent.Type.WindowStateChange and event.spontaneous():
+                # QWindow's signal also fires synchronously on setWindowState.
+                # This spontaneous native event is the compositor's report.
+                state = self._handle.windowStates()
+                self._native_window_state = state
+                self._schedule_check()
+                if not self._remaximizing:
+                    return False
+                if state & Qt.WindowState.WindowMinimized:
+                    self._cancel_maximize_request()
+                    return False
+                if self._maximizing_requested:
+                    self._maximize_acknowledged = bool(state & Qt.WindowState.WindowMaximized
+                        and not state & Qt.WindowState.WindowFullScreen)
+                    if self._maximize_acknowledged:
+                        self._schedule_repaint(force=True)
+                elif not state & (Qt.WindowState.WindowMaximized | Qt.WindowState.WindowFullScreen):
+                    self._normal_acknowledged = True
+                    self._maximize_timer.start()
+            elif kind == QEvent.Type.Expose:
+                # This filter runs before native configure/expose processing.
+                # Read the resulting margins and refresh only after it returns.
+                self._schedule_repaint()
+            return False
+        if watched is not self.window:
+            return False
         if kind == QEvent.Type.Show:
-            handle = self.window.windowHandle()
-            if handle is not None and handle is not self._handle:
-                self._handle = handle
-                handle.screenChanged.connect(self._desktop_changed)
+            self._bind_native_handle()
             self._schedule_check()
+            self._schedule_repaint()
         elif kind == QEvent.Type.WindowActivate:
             self._schedule_check()
             self._retry_timer.start()
         elif kind == QEvent.Type.WindowStateChange:
+            if (self._remaximizing and not self._setting_window_state
+                    and not event.spontaneous()
+                    and self.window.windowState() & (
+                        Qt.WindowState.WindowMaximized | Qt.WindowState.WindowMinimized
+                        | Qt.WindowState.WindowFullScreen) != Qt.WindowState.WindowMaximized):
+                # Respect an explicit state change made while the compositor
+                # is still acknowledging our maximize request.
+                self._cancel_maximize_request()
             if not self._remaximizing:
                 state = self.window.windowState()
                 if not state & (Qt.WindowState.WindowFullScreen | Qt.WindowState.WindowMinimized):
@@ -108,6 +154,103 @@ class WindowGeometryGuard(QObject):
         elif kind == QEvent.Type.Move:
             self._remember_normal_geometry()
         return False
+
+    def _bind_native_handle(self):
+        handle = self.window.windowHandle()  # Do not create a surface with winId().
+        if handle is self._handle:
+            return
+        if self._handle is not None:
+            try:
+                self._handle.removeEventFilter(self)
+                self._handle.screenChanged.disconnect(self._desktop_changed)
+            except (RuntimeError, TypeError):
+                pass  # An earlier native window may already have been deleted.
+        self._handle = handle
+        self._native_window_state = None
+        if handle is not None:
+            handle.installEventFilter(self)
+            handle.screenChanged.connect(self._desktop_changed)
+
+    def _native_frame(self):
+        handle = self.window.windowHandle()
+        if handle is not None:
+            # QWidget's cached frame strut can retain normal-window margins
+            # after a same-client-size maximize. Zero native margins are valid.
+            margins = handle.frameMargins()
+            return self.window.geometry().marginsAdded(margins), (
+                max(0, margins.left() + margins.right()),
+                max(0, margins.top() + margins.bottom()),
+            )
+        frame = self.window.frameGeometry()
+        return frame, (max(0, frame.width() - self.window.width()),
+                       max(0, frame.height() - self.window.height()))
+
+    def _native_paint_fingerprint(self):
+        handle = self.window.windowHandle()
+        if handle is None:
+            return None
+        margins = handle.frameMargins()
+        return (self.window.width(), self.window.height(), margins.left(), margins.top(),
+                margins.right(), margins.bottom(), handle.devicePixelRatio())
+
+    def _schedule_repaint(self, *, force=False):
+        if self._stopped:
+            return
+        self._repaint_pending |= force
+        if not self._repaint_timer.isActive():
+            self._repaint_timer.start()
+
+    def _cancel_maximize_request(self):
+        self._maximize_timer.stop()
+        self._maximizing_requested = False
+        self._maximize_acknowledged = False
+        self._normal_acknowledged = False
+        self._remaximizing = False
+
+    def _set_owned_window_state(self, state):
+        self._setting_window_state = True
+        try:
+            self.window.setWindowState(state)
+        finally:
+            self._setting_window_state = False
+
+    def _refresh_backing_store(self):
+        if self._stopped:
+            return
+        if self._maximizing_requested and self._maximize_acknowledged:
+            # Finish only after QWidget has handled the native state event and
+            # its following configure. Late normal acknowledgements/resizes
+            # must not overwrite the user's saved normal geometry meanwhile.
+            if self.window.isMaximized() and not self.window.isMinimized():
+                self._maximizing_requested = False
+                self._maximize_acknowledged = False
+                self._normal_acknowledged = False
+                self._remaximizing = False
+                self._maximized = True
+                self._schedule_check()
+        fingerprint = self._native_paint_fingerprint()
+        changed = fingerprint is not None and fingerprint != self._paint_fingerprint
+        self._paint_fingerprint = fingerprint
+        if not self._repaint_pending and not changed:
+            return
+        window = self.window
+        handle = window.windowHandle()
+        if (not window.isVisible() or window.isMinimized() or not window.updatesEnabled()
+                or self._remaximizing or (handle is not None and not handle.isExposed())):
+            # The next expose/show or the end of a repair can retry, without a
+            # polling timer or reopening/minimization changes.
+            self._repaint_pending = True
+            return
+        self._repaint_pending = False
+        # A top-level update alone can subtract opaque children from its dirty
+        # region. Include viewports and controls to refill a reallocated raster
+        # backing store without resizing, toggling updates, or reloading pages.
+        for widget in (window, *window.findChildren(QWidget)):
+            if (widget.window() is window and widget.isVisible()
+                    and widget.updatesEnabled()):
+                widget.update()
+        self._last_repaint_at = time.monotonic()
+        self._repaint_count += 1
 
     def _remember_normal_geometry(self):
         if not self._remaximizing and not self._restore_normal and not self.window.windowState() & (
@@ -149,6 +292,7 @@ class WindowGeometryGuard(QObject):
         # Rebind on the deferred check, after that transition has completed.
         self._refresh_maximized = True
         self._retry_refresh = True
+        self._schedule_repaint(force=True)
         self._schedule_check()
         self._retry_timer.start()
 
@@ -168,6 +312,8 @@ class WindowGeometryGuard(QObject):
             self._check_timer.start()
 
     def _retry_check(self):
+        if self._retry_refresh:
+            self._schedule_repaint(force=True)
         self._refresh_maximized |= self._retry_refresh
         self._retry_refresh = False
         self._schedule_check()
@@ -178,13 +324,14 @@ class WindowGeometryGuard(QObject):
             # Passing directly from fullscreen to maximized makes Qt replace
             # normalGeometry with the fullscreen size. Restore normal first.
             self._remaximizing = self._maximized
+            self._normal_acknowledged = False
             self._restore_normal = True
             state &= ~(Qt.WindowState.WindowFullScreen | Qt.WindowState.WindowMaximized)
-            self.window.setWindowState(state)
+            self._set_owned_window_state(state)
             if self._maximized:
                 if self._stopped or not self.window.isVisible():
                     self._restore_normal_geometry()
-                    self.window.setWindowState(state | Qt.WindowState.WindowMaximized)
+                    self._set_owned_window_state(state | Qt.WindowState.WindowMaximized)
                     self._remaximizing = False
                 else:
                     self._maximize_timer.start()
@@ -193,9 +340,18 @@ class WindowGeometryGuard(QObject):
 
     def _recover(self):
         window = self.window
-        if self._stopped or not window.isVisible() or window.isMinimized():
+        if self._stopped or self._remaximizing or not window.isVisible() or window.isMinimized():
             return
         self._watch_screen(window.screen())
+        if QApplication.platformName().startswith("wayland") and window.windowHandle() is not None:
+            wanted = (Qt.WindowState.WindowFullScreen if window.isFullScreen()
+                      else Qt.WindowState.WindowMaximized if window.isMaximized() else None)
+            if wanted is not None and (self._native_window_state is None
+                                      or not self._native_window_state & wanted):
+                # Qt reports requested states optimistically. Starting an
+                # inverse request before xdg-shell applied the first one can
+                # be discarded as a no-op. Its native report schedules a check.
+                return
         if self._leave_fullscreen():
             # Let the native configure restore the windowed size before
             # checking it against the current screen.
@@ -217,9 +373,7 @@ class WindowGeometryGuard(QObject):
             available = desktop_area
         if not window.isMaximized() and self._restore_normal:
             self._restore_normal_geometry()
-        frame = window.frameGeometry()
-        extra_width = max(0, frame.width() - window.width())
-        extra_height = max(0, frame.height() - window.height())
+        frame, (extra_width, extra_height) = self._native_frame()
         client_space = QSize(
             max(1, available.width() - extra_width),
             max(1, available.height() - extra_height),
@@ -242,7 +396,8 @@ class WindowGeometryGuard(QObject):
                     return
                 self._last_repair_key, self._last_repair_at = key, now
                 self._remaximizing = True
-                window.setWindowState(window.windowState() & ~Qt.WindowState.WindowMaximized)
+                self._normal_acknowledged = False
+                self._set_owned_window_state(window.windowState() & ~Qt.WindowState.WindowMaximized)
                 self._maximize_timer.start()
             return
 
@@ -255,6 +410,7 @@ class WindowGeometryGuard(QObject):
                 # Let the compositor reserve dock/panel space and place the
                 # window on this output. Global move() is unavailable here.
                 window.setWindowState(window.windowState() | Qt.WindowState.WindowMaximized)
+                self._schedule_repaint(force=True)
             else:
                 self._remember_normal_geometry()
             return
@@ -266,12 +422,26 @@ class WindowGeometryGuard(QObject):
         self._remember_normal_geometry()
 
     def _finish_maximize(self):
+        if not self._remaximizing:
+            return
+        if (QApplication.platformName().startswith("wayland")
+                and self.window.windowHandle() is not None and not self._normal_acknowledged):
+            # xdg-shell compares requests with its last applied state. Sending
+            # maximize before the normal configure is applied can be discarded
+            # as already maximized. Its native acknowledgement restarts this
+            # timer after dispatch, without polling or guessing an ack delay.
+            return
         if not self._stopped and self.window.isVisible() and not self.window.isMinimized():
             # A Wayland configure may suggest a different normal size during
             # the round trip. Keep the user's size for later unmaximizing.
             self._restore_normal_geometry()
-            self.window.setWindowState(self.window.windowState() | Qt.WindowState.WindowMaximized)
-        self._remaximizing = False
+            self._maximizing_requested = (QApplication.platformName().startswith("wayland")
+                                          and self.window.windowHandle() is not None)
+            self._maximize_acknowledged = False
+            self._set_owned_window_state(self.window.windowState() | Qt.WindowState.WindowMaximized)
+        if not self._maximizing_requested:
+            self._remaximizing = False
+        self._schedule_repaint(force=True)
         self._schedule_check()
 
     def stop(self):
@@ -280,6 +450,11 @@ class WindowGeometryGuard(QObject):
         self._check_timer.stop()
         self._retry_timer.stop()
         self._maximize_timer.stop()
+        self._repaint_timer.stop()
+        self._repaint_pending = False
+        self._maximizing_requested = False
+        self._maximize_acknowledged = False
+        self._normal_acknowledged = False
         self._work_area_probe.stop()
         self._leave_fullscreen()
         if self._remaximizing:

@@ -450,6 +450,11 @@ class DiagnosticInterface(QObject):
             "status_bar": self._widget_snapshot(self._status_bar, details=False),
             "guard": {
                 "stopped": guard._stopped, "remaximizing": guard._remaximizing,
+                "maximizing_requested": guard._maximizing_requested,
+                "maximize_acknowledged": guard._maximize_acknowledged,
+                "normal_acknowledged": guard._normal_acknowledged,
+                "native_reported_state": guard._native_window_state.value
+                if guard._native_window_state is not None else None,
                 "maximized_intent": guard._maximized, "refresh_maximized": guard._refresh_maximized,
                 "retry_refresh": guard._retry_refresh, "restore_normal": guard._restore_normal,
                 "normal_geometry": _rect(guard._normal_geometry),
@@ -457,10 +462,17 @@ class DiagnosticInterface(QObject):
                 "desktop_work_area": guard._work_area_probe.snapshot(window.screen()),
                 "last_repair_age_seconds": round(max(0, time.monotonic() - guard._last_repair_at), 3)
                 if math.isfinite(guard._last_repair_at) else None,
+                "paint_refresh": {
+                    "forced": guard._repaint_pending, "count": guard._repaint_count,
+                    "age_seconds": round(max(0, time.monotonic() - guard._last_repaint_at), 3)
+                    if math.isfinite(guard._last_repaint_at) else None,
+                    "native_fingerprint": list(guard._paint_fingerprint)
+                    if guard._paint_fingerprint is not None else None,
+                },
                 "timers": {
                     name: {"active": timer.isActive(), "remaining_ms": timer.remainingTime()}
                     for name, timer in (("check", guard._check_timer), ("retry", guard._retry_timer),
-                                        ("maximize", guard._maximize_timer))
+                                        ("maximize", guard._maximize_timer), ("repaint", guard._repaint_timer))
                 },
             },
         }

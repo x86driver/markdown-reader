@@ -116,6 +116,8 @@ class DiagnosticTests(unittest.TestCase):
         self.assertEqual(data["process"]["pid"], os.getpid())
         self.assertEqual(data["window"]["native_id"], int(native_id))
         self.assertEqual(data["window"]["guard"]["maximized_intent"], self.window.isMaximized())
+        self.assertIn("count", data["window"]["guard"]["paint_refresh"])
+        self.assertIn("repaint", data["window"]["guard"]["timers"])
         self.assertTrue(data["screens"])
         self.assertAlmostEqual(data["readers"][0]["zoom"], 1.3)
         self.assertAlmostEqual(data["readers"][0]["css_scroll"]["y"], 600, delta=5)

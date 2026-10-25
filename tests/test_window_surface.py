@@ -12,8 +12,8 @@ import time
 import unittest
 from unittest.mock import patch
 
-from PySide6.QtCore import QCoreApplication, QEvent, QSettings, QSize, Qt, qVersion
-from PySide6.QtGui import QOpenGLContext
+from PySide6.QtCore import QCoreApplication, QEvent, QPoint, QRect, QSettings, QSize, Qt, qVersion
+from PySide6.QtGui import QImage, QOpenGLContext
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
@@ -76,6 +76,42 @@ def content_framebuffer(window):
     finally:
         bind(0x0DE1, previous.value)
     return texture.value, QSize(width.value, height.value)
+
+
+def wayland_backing_store_image(window):
+    """Copy this Qt Wayland image store without requesting a new paint.
+
+    This platform-specific regression deliberately observes the existing SHM
+    pixels after normal events have settled. QWidget.grab(), render(), and the
+    GL helper above would repaint first and erase the failure being tested.
+    """
+    import shiboken6
+
+    device = window.backingStore().paintDevice()
+    if device is None or device.devType() != 3:  # QInternal::Image, Qt 6.11.2
+        raise unittest.SkipTest("Requires the Qt Wayland QImage backing store")
+    if not isinstance(device, QImage):
+        # PySide can expose the paint device through its QPaintDevice base.
+        # Verify its actual Qt type above before wrapping the same pointer.
+        device = shiboken6.wrapInstance(shiboken6.getCppPointer(device)[0], QImage)
+    return device.copy()
+
+
+def black_or_transparent_ratio(image, window, widget, local_rect=None):
+    """Sample a widget's existing raster pixels, independently of Qt visibility."""
+    region = local_rect if local_rect is not None else widget.rect()
+    mapped = region.translated(widget.mapTo(window, QPoint()))
+    ratio = image.devicePixelRatioF()
+    physical = QRect(mapped.topLeft() * ratio, mapped.size() * ratio)
+    if physical.isEmpty() or not image.rect().contains(physical):
+        raise AssertionError(f"Widget pixels {physical} are outside backing image {image.size()}")
+    invalid, total = 0, 0
+    for y in range(physical.top(), physical.bottom() + 1, 4):
+        for x in range(physical.left(), physical.right() + 1, 4):
+            color = image.pixelColor(x, y)
+            invalid += color.alpha() == 0 or max(color.red(), color.green(), color.blue()) < 8
+            total += 1
+    return invalid / total
 
 
 class ObservedFinderWindow(FinderWindow):
@@ -429,9 +465,12 @@ class NativeWindowSurfaceTests(unittest.TestCase):
         self.window.windowHandle().windowStateChanged.connect(states.append)
         # Replay the captured frame overflow while preserving maximized state.
         # The repair itself and subsequent configure use the real compositor.
-        frame = self.window.frameGeometry()
-        frame.setHeight(area.height() + 66)
-        with patch.object(self.window, "frameGeometry", return_value=frame):
+        # Native margins are authoritative now; replay the oversized client
+        # geometry rather than the intentionally ignored QWidget frame cache.
+        client = self.window.geometry()
+        client.setHeight(area.height() + 66 - self.window.windowHandle().frameMargins().top()
+                         - self.window.windowHandle().frameMargins().bottom())
+        with patch.object(self.window, "geometry", return_value=client):
             guard._recover()
         wait_until(lambda: Qt.WindowState.WindowNoState in states and self.window.isMaximized())
         QTest.qWait(1700)
@@ -496,6 +535,94 @@ class NativeWindowSurfaceTests(unittest.TestCase):
         self.assertAlmostEqual(reader.view.zoomFactor(), 1.3)
         self.assertAlmostEqual(javascript(reader, "window.scrollY"), 900, delta=5)
         self.assert_stable_window()
+
+    def test_same_client_maximize_repaints_margin_reallocated_backing_store(self):
+        if self.app.platformName() not in {"wayland", "wayland-egl"} or qVersion() != "6.11.2":
+            self.skipTest("Pixel regression for Qt 6.11.2 Wayland decoration-margin changes")
+        self.show_window()
+        window = self.window
+        if not window.windowHandle().isExposed():
+            self.skipTest("Requires an exposed Wayland window for natural backing-store paints")
+        reader = self.open_document(self.first)
+        reader._set_zoom(1.3)
+        self.scroll_to(reader, 900)
+        page = reader.page
+        native_id = int(window.internalWinId())
+        guard = window._window_geometry_guard
+
+        # Deliberately make the normal client as large as the maximized client.
+        # Suspend only work-area correction so it cannot resize this synthetic
+        # normal window. Keep the native Expose observer and visual-repair timer
+        # running: those are the production behavior this regression verifies.
+        timers = (guard._check_timer, guard._retry_timer)
+        previous_blocks = []
+        for timer in timers:
+            timer.stop()
+            previous_blocks.append(timer.blockSignals(True))
+        try:
+            window.showMaximized()
+            wait_until(window.isMaximized)
+            QTest.qWait(700)
+            maximized_size = window.size()
+            maximized_margins = window.windowHandle().frameMargins()
+            window.showNormal()
+            wait_until(lambda: not window.isMaximized())
+            QTest.qWait(300)
+            normal_margins = window.windowHandle().frameMargins()
+            if normal_margins == maximized_margins:
+                self.skipTest("Compositor does not change native margins when maximizing")
+            window.resize(maximized_size)
+            wait_until(lambda: window.size() == maximized_size)
+            # Let the normal-size full paint complete before changing only the
+            # native decoration margins; otherwise a pending full paint masks
+            # the Qt SHM allocation/damage bug.
+            QTest.qWait(450)
+            normal_restore_size = window.normalGeometry().size()
+            healthy = wayland_backing_store_image(window)
+            self.assertLess(black_or_transparent_ratio(healthy, window, window.statusBar()), 0.01)
+            viewport = reader.outline.viewport()
+            viewport_top = QRect(8, 0, max(1, viewport.width() - 16), min(48, viewport.height()))
+            self.assertLess(black_or_transparent_ratio(healthy, window, viewport, viewport_top), 0.01)
+
+            window.showMaximized()
+            wait_until(lambda: window.isMaximized()
+                       and window.windowHandle().frameMargins() == maximized_margins)
+            self.assertEqual(window.size(), maximized_size)
+            # Only a small raster update: without the production visual repair,
+            # Qt allocates a cleared backing image for the new native margins
+            # yet regards the unchanged client-size contents as already valid.
+            # The status bar/outline remain transparent even though dimensions,
+            # widget visibility, and EGL surface sizes all look correct.
+            window.tabs.tabBar().update(window.tabs.tabBar().tabRect(0))
+            QTest.qWait(500)
+            observed = wayland_backing_store_image(window)
+            self.assertEqual(observed.size(), maximized_size * observed.devicePixelRatioF())
+            self.assertLess(
+                black_or_transparent_ratio(observed, window, window.statusBar()), 0.01,
+                "Same-client maximization left the status-bar raster pixels black/transparent",
+            )
+            self.assertLess(
+                black_or_transparent_ratio(observed, window, viewport, viewport_top), 0.01,
+                "Same-client maximization left the outline viewport black/transparent",
+            )
+            self.assertEqual(int(window.internalWinId()), native_id)
+            self.assertIs(window.current_reader(), reader)
+            self.assertIs(reader.page, page)
+            self.assertAlmostEqual(reader.view.zoomFactor(), 1.3)
+            self.assertAlmostEqual(javascript(reader, "window.scrollY"), 900, delta=5)
+            self.assert_stable_window()
+
+            window.showNormal()
+            wait_until(lambda: not window.isMaximized() and window.size() == normal_restore_size)
+            self.assertEqual(window.normalGeometry().size(), normal_restore_size)
+            self.assertIs(reader.page, page)
+            self.assertAlmostEqual(reader.view.zoomFactor(), 1.3)
+            self.assertAlmostEqual(javascript(reader, "window.scrollY"), 900, delta=5)
+            self.assert_stable_window()
+        finally:
+            for timer, previous in zip(timers, previous_blocks):
+                timer.stop()
+                timer.blockSignals(previous)
 
 
 if __name__ == "__main__":
