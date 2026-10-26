@@ -99,6 +99,11 @@ debug 即可；不需要 sudo，也不需要先重新開啟或修正視窗，以
 `guard.paint_refresh` 記錄配置變更後的完整補畫次數、距今秒數及原生尺寸／邊距／
 縮放指紋，`guard.timers.repaint` 顯示延後補畫是否仍在等待；這些是程式發出的
 補畫請求，仍須搭配實際像素判讀，不代表桌面已呈現。
+閱讀位置異常時，另比對 `guard.reading_recovery_active`／`sleeping` 與各
+`readers[].viewport_restore`：其中 `css_target` 是尺寸變動前保留的目標，
+`applied_css_scroll` 是網頁實際可到達的位置，並提供視窗恢復等待狀態、操作取消、
+還原與符合寬度計時器。`css_scroll` 是當下 Qt 回報，縮放過渡中可能暫時不同；
+待還原完成才應以它判斷最終位置。
 底部狀態列消失、分頁被裁切等問題可再比對：
 
 - `window.native`：原生 QWindow 尺寸、邊距、狀態與縮放，並列出用原生邊距

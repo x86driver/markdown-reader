@@ -95,6 +95,8 @@ class SessionIntegrationTests(unittest.TestCase):
         ]
 
     def scroll_to(self, tab, y):
+        # A matching zoom factor can precede its asynchronous position restore.
+        wait_until(lambda: not tab.viewport_restore_pending and not tab.session_restore_pending)
         javascript(tab, f"window.scrollTo(0, {y}); true")
         wait_until(lambda: abs(javascript(tab, "window.scrollY") - y) < 3)
         wait_until(lambda: abs(tab.page.scrollPosition().y() / tab.view.zoomFactor() - y) < 3)

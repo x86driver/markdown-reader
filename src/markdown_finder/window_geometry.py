@@ -3,7 +3,7 @@
 import sys
 import time
 
-from PySide6.QtCore import QObject, QEvent, QSize, QTimer, Qt, SLOT, Slot
+from PySide6.QtCore import QObject, QEvent, QSize, QTimer, Qt, Signal, SLOT, Slot
 from PySide6.QtWidgets import QApplication, QWidget
 
 from .desktop_workarea import DesktopWorkAreaProbe
@@ -24,10 +24,15 @@ class WindowGeometryGuard(QObject):
     their geometry to QScreen.availableGeometry().
     """
 
+    recovery_started = Signal()
+    recovery_finished = Signal()
+
     def __init__(self, window: QWidget):
         super().__init__(window)
         self.window = window
         self._stopped = False
+        self._recovery_active = False
+        self._sleeping = False
         self._remaximizing = False
         self._maximizing_requested = False
         self._maximize_acknowledged = False
@@ -206,6 +211,7 @@ class WindowGeometryGuard(QObject):
         self._maximize_acknowledged = False
         self._normal_acknowledged = False
         self._remaximizing = False
+        self._schedule_check()
 
     def _set_owned_window_state(self, state):
         self._setting_window_state = True
@@ -215,6 +221,12 @@ class WindowGeometryGuard(QObject):
             self._setting_window_state = False
 
     def _refresh_backing_store(self):
+        try:
+            self._refresh_window_backing_store()
+        finally:
+            self._maybe_finish_recovery()
+
+    def _refresh_window_backing_store(self):
         if self._stopped:
             return
         if self._maximizing_requested and self._maximize_acknowledged:
@@ -288,6 +300,7 @@ class WindowGeometryGuard(QObject):
     def _desktop_changed(self, *args):
         if self._stopped:
             return
+        self._begin_recovery()
         # screenRemoved is emitted before Qt moves windows to another output.
         # Rebind on the deferred check, after that transition has completed.
         self._refresh_maximized = True
@@ -304,8 +317,40 @@ class WindowGeometryGuard(QObject):
 
     @Slot(bool)
     def _prepare_for_sleep(self, sleeping):
-        if not sleeping:
+        if self._stopped:
+            return
+        self._sleeping = sleeping
+        if sleeping:
+            self._begin_recovery()
+        else:
             self._desktop_changed()
+
+    def _begin_recovery(self):
+        if not self._stopped and not self._recovery_active:
+            self._recovery_active = True
+            self.recovery_started.emit()
+
+    def _maybe_finish_recovery(self):
+        if not self._recovery_active:
+            return
+        if not self._stopped:
+            if (self._sleeping or self._remaximizing or self._maximizing_requested
+                    or self._maximize_acknowledged or self._normal_acknowledged
+                    or self._work_area_probe.pending
+                    or any(timer.isActive() for timer in (
+                        self._check_timer, self._retry_timer, self._maximize_timer,
+                        self._repaint_timer))):
+                return
+            if (self.window.isVisible() and not self.window.isMinimized()
+                    and QApplication.platformName().startswith("wayland")
+                    and self.window.windowHandle() is not None):
+                wanted = (Qt.WindowState.WindowFullScreen if self.window.isFullScreen()
+                          else Qt.WindowState.WindowMaximized if self.window.isMaximized() else None)
+                if wanted is not None and (self._native_window_state is None
+                                          or not self._native_window_state & wanted):
+                    return  # The pending native report will schedule a check.
+        self._recovery_active = False
+        self.recovery_finished.emit()
 
     def _schedule_check(self):
         if not self._stopped and not self._remaximizing:
@@ -321,6 +366,7 @@ class WindowGeometryGuard(QObject):
     def _leave_fullscreen(self):
         state = self.window.windowState()
         if state & Qt.WindowState.WindowFullScreen:
+            self._begin_recovery()
             # Passing directly from fullscreen to maximized makes Qt replace
             # normalGeometry with the fullscreen size. Restore normal first.
             self._remaximizing = self._maximized
@@ -339,6 +385,12 @@ class WindowGeometryGuard(QObject):
         return False
 
     def _recover(self):
+        try:
+            self._recover_window()
+        finally:
+            self._maybe_finish_recovery()
+
+    def _recover_window(self):
         window = self.window
         if self._stopped or self._remaximizing or not window.isVisible() or window.isMinimized():
             return
@@ -372,13 +424,17 @@ class WindowGeometryGuard(QObject):
         if desktop_area is not None:
             available = desktop_area
         if not window.isMaximized() and self._restore_normal:
+            self._begin_recovery()
             self._restore_normal_geometry()
         frame, (extra_width, extra_height) = self._native_frame()
         client_space = QSize(
             max(1, available.width() - extra_width),
             max(1, available.height() - extra_height),
         )
-        window.setMinimumSize(self._minimum_size.boundedTo(client_space))
+        minimum = self._minimum_size.boundedTo(client_space)
+        if minimum != window.minimumSize():
+            self._begin_recovery()
+            window.setMinimumSize(minimum)
         refresh, self._refresh_maximized = self._refresh_maximized, False
         if window.isMaximized():
             # Compare the whole frame, including Qt's client-side decoration.
@@ -394,6 +450,7 @@ class WindowGeometryGuard(QObject):
                 # size. Do not enter an endless maximize/resize flash loop.
                 if key == self._last_repair_key and now - self._last_repair_at < 2.0:
                     return
+                self._begin_recovery()
                 self._last_repair_key, self._last_repair_at = key, now
                 self._remaximizing = True
                 self._normal_acknowledged = False
@@ -404,6 +461,7 @@ class WindowGeometryGuard(QObject):
         size = window.size().boundedTo(client_space)
         oversized = size != window.size()
         if oversized:
+            self._begin_recovery()
             window.resize(size)
         if QApplication.platformName().startswith("wayland"):
             if oversized:
@@ -418,6 +476,7 @@ class WindowGeometryGuard(QObject):
         left = min(max(frame.left(), available.left()), available.right() - frame.width() + 1)
         top = min(max(frame.top(), available.top()), available.bottom() - frame.height() + 1)
         if (left, top) != (frame.left(), frame.top()):
+            self._begin_recovery()
             window.move(left, top)
         self._remember_normal_geometry()
 
@@ -441,6 +500,7 @@ class WindowGeometryGuard(QObject):
             self._set_owned_window_state(self.window.windowState() | Qt.WindowState.WindowMaximized)
         if not self._maximizing_requested:
             self._remaximizing = False
+            self._normal_acknowledged = False
         self._schedule_repaint(force=True)
         self._schedule_check()
 
@@ -465,3 +525,5 @@ class WindowGeometryGuard(QObject):
         if self._sleep_connection is not None:
             self._sleep_connection.disconnect(*_SLEEP_SIGNAL, self, SLOT("_prepare_for_sleep(bool)"))
             self._sleep_connection = None
+        self._sleeping = False
+        self._maybe_finish_recovery()

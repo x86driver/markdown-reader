@@ -184,6 +184,8 @@ class FinderWindow(QMainWindow):
         if geometry is not None:
             self.restoreGeometry(geometry)
         self._window_geometry_guard = WindowGeometryGuard(self)
+        self._window_geometry_guard.recovery_started.connect(self._begin_viewport_recovery)
+        self._window_geometry_guard.recovery_finished.connect(self._end_viewport_recovery)
 
         self.search_worker = SearchThread(self)
         self.search_worker.completed.connect(self._search_completed)
@@ -300,6 +302,14 @@ class FinderWindow(QMainWindow):
                 self._saved_session = session
             else:
                 self.statusBar().showMessage("無法保存閱讀進度，請檢查設定檔的寫入權限。", 10000)
+
+    def _begin_viewport_recovery(self):
+        for tab in tuple(self._documents.values()):
+            tab.begin_viewport_recovery()
+
+    def _end_viewport_recovery(self):
+        for tab in tuple(self._documents.values()):
+            tab.end_viewport_recovery()
 
     def _build_ui(self):
         self.setStyleSheet("""
@@ -535,6 +545,8 @@ class FinderWindow(QMainWindow):
         if tab is None:
             tab = DocumentTab(path, self.tabs, external_opener=self.opener)
             self._documents[key] = tab
+            if self._window_geometry_guard._recovery_active:
+                tab.begin_viewport_recovery()
             tab.document_ready.connect(lambda document, tab=tab: self._document_ready(tab, document))
             tab.open_markdown_requested.connect(self.open_document)
             tab.error_occurred.connect(self._show_document_error)

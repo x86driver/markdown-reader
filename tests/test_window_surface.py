@@ -4,6 +4,7 @@ Run explicitly with QT_QPA_PLATFORM=wayland (or xcb) on a desktop. The
 offscreen/minimal platforms cannot reproduce a native window being replaced.
 """
 
+import json
 import os
 from pathlib import Path
 import threading
@@ -214,6 +215,9 @@ class NativeWindowSurfaceTests(unittest.TestCase):
         ]
 
     def scroll_to(self, tab, position):
+        # Matching zoom can precede automatic position restoration. Start the
+        # simulated navigation after it settles; input cancellation has its own tests.
+        wait_until(lambda: not tab.viewport_restore_pending and not tab.session_restore_pending)
         javascript(tab, f"window.scrollTo(0, {position}); true")
         wait_until(lambda: abs(javascript(tab, "window.scrollY") - position) < 3)
         wait_until(
@@ -483,6 +487,92 @@ class NativeWindowSurfaceTests(unittest.TestCase):
         self.assert_stable_window()
         self.window.showNormal()
         wait_until(lambda: not self.window.isMaximized() and self.window.size() == normal_size)
+        self.assert_stable_window()
+
+    def test_owned_resume_repair_preserves_deep_fit_width_reading_record(self):
+        if self.app.platformName() not in {"wayland", "wayland-egl"}:
+            self.skipTest("Requires native Wayland configure/maximize acknowledgements")
+        paragraph = "Temporary paragraph explains reading position across resize and zoom changes. " * 5
+        self.first.write_text(
+            "# Deep native resume recovery\n\n" + "\n\n".join(
+                f"## Section {index}\n\n{paragraph}" for index in range(650)
+            ), encoding="utf-8",
+        )
+        window = self.show_window()
+        reader = self.open_document(self.first)
+        window.resize(1715, 828)
+        wait_until(lambda: window.size() == QSize(1715, 828))
+        QTest.qWait(350)
+        normal_size = window.size()
+        reader.fit_width_button.setChecked(True)
+        window.showMaximized()
+        QTest.qWait(1700)
+        wait_until(lambda: not reader.viewport_restore_pending)
+        wait_until(lambda: abs(reader.view.zoomFactor() - reader.view.width() / 948) < 0.00001)
+        self.scroll_to(reader, 90000)
+        zoom, page, native_id = reader.view.zoomFactor(), reader.page, int(window.internalWinId())
+        maximized_size = window.size()
+
+        def position():
+            return json.loads(javascript(reader, """
+                JSON.stringify((() => {
+                    const heading = [...document.querySelectorAll('h2')]
+                        .filter(item => item.getBoundingClientRect().top <= 0).at(-1);
+                    return {y: window.scrollY, heading: heading?.id,
+                            headingTop: heading?.getBoundingClientRect().top};
+                })())
+            """))
+
+        expected = position()
+        saved = reader.session_state()
+        guard = window._window_geometry_guard
+        probe = guard._work_area_probe
+        if not probe.enabled:
+            self.skipTest("Requires a Wayland desktop work-area probe for confirmed overflow repair")
+        areas = []
+
+        def work_area_ready():
+            probe.request()
+            area = probe.area(window.screen())
+            if area is not None and not probe.pending:
+                areas.append(area)
+                return True
+            return False
+
+        wait_until(work_area_ready)
+        frame, extra = guard._native_frame()
+        frame.setHeight(areas[-1].height() + 66)
+        states, transactions = [], []
+        window.windowHandle().windowStateChanged.connect(states.append)
+        guard.recovery_started.connect(lambda: transactions.append("started"))
+        guard.recovery_finished.connect(lambda: transactions.append("finished"))
+        # Replay confirmed frame overflow, then let real Wayland acknowledgements
+        # and configure events carry the owned normal/maximized transaction.
+        # No reader recovery method is called by the test: FinderWindow must
+        # connect the geometry guard's transaction to every live reader.
+        with patch.object(guard, "_native_frame", return_value=(frame, extra)):
+            guard._prepare_for_sleep(False)
+            wait_until(lambda: Qt.WindowState.WindowNoState in states)
+        wait_until(lambda: transactions == ["started", "finished"]
+                   and window.isMaximized() and window.size() == maximized_size)
+        wait_until(lambda: not reader.viewport_restore_pending)
+        actual = position()
+        self.assertAlmostEqual(actual["y"], expected["y"], delta=1)
+        self.assertEqual(actual["heading"], expected["heading"])
+        self.assertAlmostEqual(actual["headingTop"], expected["headingTop"], delta=1)
+        self.assertAlmostEqual(reader._css_scroll_position()[1], expected["y"], delta=1)
+        self.assertAlmostEqual(reader.session_state()["scroll_y"], saved["scroll_y"], delta=1)
+        self.assertAlmostEqual(reader.view.zoomFactor(), zoom)
+        self.assertTrue(reader.fit_width_button.isChecked())
+        self.assertIs(reader.page, page)
+        self.assertEqual(int(window.internalWinId()), native_id)
+        self.assert_stable_window()
+
+        window.showNormal()
+        wait_until(lambda: not window.isMaximized() and window.size() == normal_size)
+        wait_until(lambda: not reader.viewport_restore_pending)
+        self.assertIs(reader.page, page)
+        self.assertAlmostEqual(position()["y"], expected["y"], delta=1)
         self.assert_stable_window()
 
     def test_equal_frame_maximize_updates_content_buffer_and_preserves_reader(self):

@@ -51,6 +51,28 @@ _OUTLINE_ANCHOR_SCRIPT = """
 """
 
 
+_SCROLL_INPUT_REVISION_SCRIPT = """
+(() => {
+    const state = window.__markdownFinderScrollInput ||= {revision: 0};
+    if (!state.installed) {
+        state.installed = true;
+        const moved = event => {
+            if (event.type === 'keydown') {
+                const keys = ['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight',
+                              'PageUp', 'PageDown', 'Home', 'End', ' '];
+                if (!keys.includes(event.key) || event.altKey || event.metaKey
+                    || (event.ctrlKey && !['Home', 'End', 'ArrowUp', 'ArrowDown'].includes(event.key))) return;
+            }
+            ++state.revision;
+        };
+        for (const kind of ['wheel', 'pointerdown', 'touchstart', 'keydown'])
+            window.addEventListener(kind, moved, {capture: true, passive: true});
+    }
+    return state.revision;
+})()
+"""
+
+
 class RenderThread(QThread):
     ready = Signal(object)
     failed = Signal(str)
@@ -120,8 +142,14 @@ class DocumentTab(QWidget):
         self._generation = 0
         self._fit_reference_width: float | None = None
         self._pending_session_state: dict | None = None
+        self._pending_viewport_scroll: tuple[float, float] | None = None
+        self._viewport_recovery_held = False
+        self._viewport_recovery_cancelled = False
         self._applied_session_scroll: tuple[float, float] | None = None
         self._session_restore_token = 0
+        self._restore_layout_sample = None
+        self._restore_applied_geometry = None
+        self._restore_input_revision = None
         self._outline_width = 230
         self._outline_items: dict[str, QTreeWidgetItem] = {}
         self._outline_sync_pending = False
@@ -295,6 +323,49 @@ class DocumentTab(QWidget):
     def session_restore_pending(self) -> bool:
         return self._pending_session_state is not None
 
+    @property
+    def viewport_restore_pending(self) -> bool:
+        return self._pending_viewport_scroll is not None
+
+    def _scroll_restore_target(self):
+        if self._pending_session_state is not None:
+            return (self._pending_session_state["scroll_x"], self._pending_session_state["scroll_y"])
+        return self._pending_viewport_scroll
+
+    def _preserve_viewport_scroll(self):
+        if self._closing or self._viewport_recovery_cancelled or self._scroll_restore_target() is not None:
+            return
+        if self._active_load or self._dom_loading:
+            self._pending_viewport_scroll = self._scroll
+        elif self.loaded:
+            self._pending_viewport_scroll = self._css_scroll_position()
+        if self._pending_viewport_scroll is not None:
+            self._restore_input_revision = None
+
+    def begin_viewport_recovery(self):
+        if self._closing or self._viewport_recovery_held:
+            return
+        self._viewport_recovery_cancelled = False
+        self._preserve_viewport_scroll()
+        self._viewport_recovery_held = True
+        self._invalidate_scroll_layout()
+
+    def end_viewport_recovery(self):
+        self._viewport_recovery_held = False
+        self._viewport_recovery_cancelled = False
+        self._invalidate_scroll_layout()
+
+    def _restore_geometry(self):
+        return (self.view.width(), self.view.height(), self.view.zoomFactor())
+
+    def _invalidate_scroll_layout(self):
+        # Keep the original target through every intermediate resize/clamp.
+        self._session_restore_token += 1
+        self._applied_session_scroll = None
+        self._restore_applied_geometry = None
+        self._restore_layout_sample = None
+        self._schedule_restore()
+
     def _css_scroll_position(self):
         # WebEngine reports scrollPosition in zoomed view pixels, whereas
         # window.scrollTo accepts CSS document pixels.
@@ -307,6 +378,8 @@ class DocumentTab(QWidget):
         pending = self._pending_session_state
         if pending is not None:
             scroll_x, scroll_y = pending["scroll_x"], pending["scroll_y"]
+        elif self.viewport_restore_pending:
+            scroll_x, scroll_y = self._pending_viewport_scroll
         elif self._active_load or self._dom_loading:
             scroll_x, scroll_y = self._scroll
         else:
@@ -339,6 +412,9 @@ class DocumentTab(QWidget):
             return max(minimum, min(maximum, value))
 
         self._session_restore_token += 1
+        self._pending_viewport_scroll = None
+        self._restore_layout_sample = None
+        self._restore_input_revision = None
         self._applied_session_scroll = None
         self._pending_session_state = {
             "zoom": number("zoom", 1.0, 0.25, 5.0),
@@ -357,59 +433,128 @@ class DocumentTab(QWidget):
         self._schedule_restore()
 
     def _schedule_restore(self):
-        if self.session_restore_pending and self.loaded and self.isVisible() and not self._closing:
+        if (self._scroll_restore_target() is not None and self.loaded and self.isVisible()
+                and not self._closing and not self._viewport_recovery_held):
             self.restore_timer.start()
 
     def _cancel_session_restore(self):
-        if self.session_restore_pending:
+        if self._viewport_recovery_held:
+            self._viewport_recovery_cancelled = True
+        if self._scroll_restore_target() is not None:
             self._pending_session_state = None
+            self._pending_viewport_scroll = None
             self._applied_session_scroll = None
+            self._restore_layout_sample = None
+            self._restore_input_revision = None
             self._session_restore_token += 1
             self.restore_timer.stop()
 
     def _restore_scroll(self):
-        if not self.session_restore_pending or not self.loaded or not self.isVisible() or self._closing:
+        target = self._scroll_restore_target()
+        if (target is None or not self.loaded or not self.isVisible() or self._closing
+                or self._viewport_recovery_held):
             return
+        geometry = self._restore_geometry()
         if self._applied_session_scroll is not None:
+            if geometry != self._restore_applied_geometry:
+                self._invalidate_scroll_layout()
+                return
             current = self._css_scroll_position()
             if all(abs(a - b) < 1 for a, b in zip(current, self._applied_session_scroll)):
+                was_session = self.session_restore_pending
                 self._pending_session_state = None
+                self._pending_viewport_scroll = None
                 self._applied_session_scroll = None
-                self.state_restored.emit()
+                self._restore_input_revision = None
+                self._restore_layout_sample = None
+                self._session_restore_token += 1
+                if was_session:
+                    self.state_restored.emit()
             else:
                 self._schedule_restore()
             return
-        self._apply_outline_width()
+        if self.session_restore_pending:
+            self._apply_outline_width()
         if self.fit_width_button.isChecked():
             if self._fit_reference_width is None or self.fit_width_timer.isActive():
                 self._update_fit_width()
                 self._schedule_restore()
                 return
-        saved = self._pending_session_state
         token = self._session_restore_token
         generation = self._generation
-        expected_width = self.view.width() / self.view.zoomFactor()
+        geometry = self._restore_geometry()
+        expected_width, expected_height = geometry[0] / geometry[2], geometry[1] / geometry[2]
+
+        def valid():
+            return (not self._closing and token == self._session_restore_token
+                    and generation == self._generation and geometry == self._restore_geometry()
+                    and self.loaded and self.isVisible()
+                    and self._scroll_restore_target() is not None and not self._viewport_recovery_held)
+
+        if self._restore_input_revision is None:
+            def watched(revision):
+                if not valid():
+                    return
+                if isinstance(revision, (int, float)):
+                    self._restore_input_revision = int(revision)
+                self._schedule_restore()
+            self.page.runJavaScript(_SCROLL_INPUT_REVISION_SCRIPT, watched)
+            return
+        revision = self._restore_input_revision
 
         def restored(result):
-            if self._closing or token != self._session_restore_token or generation != self._generation:
+            if not valid():
                 return
             if isinstance(result, str):
-                scroll_x, scroll_y = json.loads(result)
-                self._applied_session_scroll = (scroll_x, scroll_y)
-                # Keep a synchronous snapshot correct until Qt receives its
-                # scrollPosition update from the renderer process.
-                self._pending_session_state["scroll_x"] = scroll_x
-                self._pending_session_state["scroll_y"] = scroll_y
+                value = json.loads(result)
+                if value.get("cancelled"):
+                    self._cancel_session_restore()
+                    return
+                if "scroll" in value:
+                    self._applied_session_scroll = tuple(value["scroll"])
+                    self._restore_applied_geometry = geometry
             self._schedule_restore()
 
-        # Checking the CSS viewport also waits for WebEngine's asynchronous
-        # zoom layout. There is no delayed JavaScript scroll left behind that
-        # could pull the reader back after the user starts navigating.
+        def measured(result):
+            if not valid():
+                return
+            if not isinstance(result, str):
+                self._schedule_restore()
+                return
+            value = json.loads(result)
+            if value.get("cancelled"):
+                self._cancel_session_restore()
+                return
+            layout = value["layout"]
+            if (abs(layout[0] - expected_width) >= 2 or abs(layout[1] - expected_height) >= 2):
+                self._restore_layout_sample = None
+                self._schedule_restore()
+                return
+            sample = (geometry, tuple(layout))
+            if sample != self._restore_layout_sample:
+                self._restore_layout_sample = sample
+                self._schedule_restore()
+                return
+            # Recheck both viewport axes and the DOM input revision in the same
+            # short script as scrollTo. No delayed RAF/timeout can snap back
+            # after navigation, even when Python's callback is already stale.
+            self.page.runJavaScript(
+                "(() => { const input = window.__markdownFinderScrollInput;"
+                f" if (!input || input.revision !== {revision}) return JSON.stringify({{cancelled:true}});"
+                f" if (Math.abs(innerWidth - {expected_width!r}) >= 2 ||"
+                f" Math.abs(innerHeight - {expected_height!r}) >= 2) return false;"
+                f" window.scrollTo({target[0]!r}, {target[1]!r});"
+                " return JSON.stringify({scroll:[scrollX,scrollY]}); })()", restored,
+            )
+
+        # Timer expiry alone does not mean renderer zoom/layout is current.
+        # Measure twice without moving the page, including height and content
+        # bounds, then await Qt's asynchronous scrollPosition acknowledgement.
         self.page.runJavaScript(
-            "{ if (Math.abs(window.innerWidth - " + repr(expected_width) + ") < 2) {"
-            f" window.scrollTo({saved['scroll_x']}, {saved['scroll_y']});"
-            " JSON.stringify([window.scrollX, window.scrollY]);"
-            " } else { false; } }", restored,
+            "(() => { const input = window.__markdownFinderScrollInput;"
+            f" if (!input || input.revision !== {revision}) return JSON.stringify({{cancelled:true}});"
+            " return JSON.stringify({layout:[innerWidth,innerHeight,"
+            "document.documentElement.scrollWidth,document.documentElement.scrollHeight]}); })()", measured,
         )
 
     def _outline_clicked(self, item, column=0):
@@ -490,12 +635,18 @@ class DocumentTab(QWidget):
         if self._active_load or self._worker is not None:
             self._reload_pending = True
             return
+        scroll = self._scroll_restore_target() or self._css_scroll_position()
         self._active_load = True
         self.loaded = False
         self.outline_sync_timer.stop()
         self._reload_pending = False
         self._applied_session_scroll = None
-        self._scroll = self._css_scroll_position()
+        self._session_restore_token += 1
+        self._restore_layout_sample = None
+        self._restore_input_revision = None
+        self._scroll = scroll
+        if self.fit_width_button.isChecked() and not self.session_restore_pending:
+            self._pending_viewport_scroll = scroll
         self._fingerprint = self._file_fingerprint()
         self._watch_file()
         self._set_status("正在載入文件…")
@@ -554,7 +705,7 @@ class DocumentTab(QWidget):
                 anchor = self._pending_anchor
                 self._pending_anchor = None
                 self.scroll_to_anchor(anchor)
-            elif self.session_restore_pending:
+            elif self._scroll_restore_target() is not None:
                 self._schedule_restore()
             else:
                 self.page.runJavaScript(f"window.scrollTo({self._scroll[0]}, {self._scroll[1]});")
@@ -679,6 +830,13 @@ class DocumentTab(QWidget):
 
     def eventFilter(self, watched, event):
         if watched is self.view and event.type() in (QEvent.Type.Resize, QEvent.Type.Show):
+            # Observe the old renderer scroll before QWebEngineView handles the
+            # new viewport. Capturing at the later fit timer is already too late:
+            # Chromium may have reflowed and moved its scroll anchor by then.
+            if self.fit_width_button.isChecked() or self._viewport_recovery_held:
+                self._preserve_viewport_scroll()
+            if self._scroll_restore_target() is not None:
+                self._invalidate_scroll_layout()
             if self.fit_width_button.isChecked() and not self._closing:
                 self.fit_width_timer.start()
             self._install_scroll_input_filter()
@@ -703,9 +861,11 @@ class DocumentTab(QWidget):
                     Qt.Key.Key_Right, Qt.Key.Key_PageUp, Qt.Key.Key_PageDown,
                     Qt.Key.Key_Home, Qt.Key.Key_End, Qt.Key.Key_Space,
                 )
-                shortcut = modifiers & (Qt.KeyboardModifier.ControlModifier
-                                        | Qt.KeyboardModifier.AltModifier
-                                        | Qt.KeyboardModifier.MetaModifier)
+                shortcut = modifiers & (Qt.KeyboardModifier.AltModifier | Qt.KeyboardModifier.MetaModifier)
+                if modifiers & Qt.KeyboardModifier.ControlModifier and event.key() not in (
+                    Qt.Key.Key_Home, Qt.Key.Key_End, Qt.Key.Key_Up, Qt.Key.Key_Down,
+                ):
+                    shortcut = True
                 if navigation_key and not shortcut:
                     self._cancel_session_restore()
         return super().eventFilter(watched, event)
@@ -718,9 +878,13 @@ class DocumentTab(QWidget):
 
     def _fit_width_toggled(self, enabled):
         if enabled:
+            self._preserve_viewport_scroll()
             self._update_fit_width()
+            self._schedule_restore()
         else:
             self.fit_width_timer.stop()
+            if self.viewport_restore_pending and not self.session_restore_pending:
+                self._cancel_session_restore()
 
     def _update_fit_width(self):
         if self._closing or not self.loaded or not self.fit_width_button.isChecked():
@@ -751,7 +915,12 @@ class DocumentTab(QWidget):
             self.fit_width_button.setChecked(False)
             factor = round(factor, 2)
         factor = max(0.25, min(5.0, factor))
+        if automatic and self.fit_width_button.isChecked():
+            self._preserve_viewport_scroll()
+        changed = factor != self.view.zoomFactor()
         self.view.setZoomFactor(factor)
+        if changed and self._scroll_restore_target() is not None:
+            self._invalidate_scroll_layout()
         self.zoom_button.setText(f"{self.view.zoomFactor():.0%}")
         self._schedule_outline_sync()
 
@@ -759,6 +928,7 @@ class DocumentTab(QWidget):
         if self._closing:
             return
         self._closing = True
+        self._session_restore_token += 1
         self._reload_pending = False
         self.watch_timer.stop()
         self.fit_width_timer.stop()

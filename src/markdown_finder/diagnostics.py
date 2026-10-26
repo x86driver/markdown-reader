@@ -453,6 +453,8 @@ class DiagnosticInterface(QObject):
                 "maximizing_requested": guard._maximizing_requested,
                 "maximize_acknowledged": guard._maximize_acknowledged,
                 "normal_acknowledged": guard._normal_acknowledged,
+                "reading_recovery_active": guard._recovery_active,
+                "sleeping": guard._sleeping,
                 "native_reported_state": guard._native_window_state.value
                 if guard._native_window_state is not None else None,
                 "maximized_intent": guard._maximized, "refresh_maximized": guard._refresh_maximized,
@@ -502,6 +504,17 @@ class DiagnosticInterface(QObject):
                 "css_scroll": {"x": scroll_x, "y": scroll_y},
                 "fit_width": reader.fit_width_button.isChecked(),
                 "session_restore_pending": reader.session_restore_pending,
+                "viewport_restore": {
+                    "pending": reader.viewport_restore_pending,
+                    "held_for_window": reader._viewport_recovery_held,
+                    "cancelled_by_navigation": reader._viewport_recovery_cancelled,
+                    "css_target": reader._scroll_restore_target(),
+                    "applied_css_scroll": reader._applied_session_scroll,
+                    "token": reader._session_restore_token,
+                    "input_revision": reader._restore_input_revision,
+                    "restore_timer_active": reader.restore_timer.isActive(),
+                    "fit_timer_active": reader.fit_width_timer.isActive(),
+                },
                 "view_geometry": _rect(reader.view.geometry()),
                 "outline_visible": reader.outline_button.isChecked(),
             })

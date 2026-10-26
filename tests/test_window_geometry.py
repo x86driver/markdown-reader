@@ -135,6 +135,62 @@ class WindowGeometryTests(unittest.TestCase):
             change.assert_not_called()
         self.assertEqual(self.window.geometry(), geometry)
 
+    def test_sleep_and_desktop_recovery_hold_until_existing_retry_and_check_settle(self):
+        transitions = []
+        self.guard.recovery_started.connect(lambda: transitions.append("started"))
+        self.guard.recovery_finished.connect(lambda: transitions.append("finished"))
+        self.guard._prepare_for_sleep(True)
+        self.guard._prepare_for_sleep(True)
+        self.guard._maybe_finish_recovery()
+        self.assertEqual(transitions, ["started"])
+        self.assertTrue(self.guard._recovery_active)
+        self.guard._prepare_for_sleep(False)
+        self.guard._desktop_changed()
+        QTest.qWait(400)
+        self.assertTrue(self.guard._recovery_active)
+        self.assertEqual(transitions, ["started"])
+        wait_until(lambda: not self.guard._recovery_active)
+        self.assertEqual(transitions, ["started", "finished"])
+        self.assertFalse(self.guard._retry_timer.isActive())
+        self.assertFalse(self.guard._check_timer.isActive())
+        self.assertFalse(self.guard._repaint_timer.isActive())
+
+    def test_recovery_cannot_finish_while_native_ack_or_work_area_query_is_pending(self):
+        transitions = []
+        self.guard.recovery_started.connect(lambda: transitions.append("started"))
+        self.guard.recovery_finished.connect(lambda: transitions.append("finished"))
+        self.guard._retry_timer.stop()
+        self.guard._check_timer.stop()
+        self.guard._repaint_timer.stop()
+        self.guard._begin_recovery()
+        self.guard._remaximizing = True
+        self.guard._maximizing_requested = True
+        self.guard._maybe_finish_recovery()
+        self.assertTrue(self.guard._recovery_active)
+        self.guard._remaximizing = False
+        self.guard._maximizing_requested = False
+        with patch.object(type(self.guard._work_area_probe), "pending", new_callable=PropertyMock) as pending:
+            pending.return_value = True
+            self.guard._maybe_finish_recovery()
+            self.assertTrue(self.guard._recovery_active)
+            pending.return_value = False
+            self.guard._maybe_finish_recovery()
+        self.assertFalse(self.guard._recovery_active)
+        self.assertEqual(transitions, ["started", "finished"])
+
+    def test_stop_releases_recovery_even_while_sleeping_and_awaiting_ack(self):
+        transitions = []
+        self.guard.recovery_started.connect(lambda: transitions.append("started"))
+        self.guard.recovery_finished.connect(lambda: transitions.append("finished"))
+        self.guard._prepare_for_sleep(True)
+        self.guard._remaximizing = True
+        self.guard._maximizing_requested = True
+        self.guard.stop()
+        self.assertFalse(self.guard._recovery_active)
+        self.assertEqual(transitions, ["started", "finished"])
+        self.guard._maybe_finish_recovery()
+        self.assertEqual(transitions, ["started", "finished"])
+
     def test_reactivation_preserves_healthy_maximized_window_without_roundtrip(self):
         self.window.showMaximized()
         QTest.qWait(450)
@@ -461,6 +517,7 @@ class WindowGeometryTests(unittest.TestCase):
         self.guard._prepare_for_sleep(False)
         QTest.qWait(1600)
         self.assertTrue(self.window.isMinimized())
+        self.assertFalse(self.guard._recovery_active)
         self.guard.stop()
         self.window.close()
         self.guard._prepare_for_sleep(False)

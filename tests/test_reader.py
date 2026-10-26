@@ -363,6 +363,9 @@ class ReaderTests(unittest.TestCase):
             "document.querySelector('.markdown-body').getBoundingClientRect().width"
             " - document.documentElement.clientWidth"
         )) < 2)
+        # Zoom can match before its asynchronous scroll restoration finishes.
+        # Start simulated navigation only after the automatic layout settles.
+        wait_until(lambda: not self.tab.viewport_restore_pending)
 
     def test_comments_are_hidden_in_webengine_and_excluded_from_outline(self):
         self.replace(
