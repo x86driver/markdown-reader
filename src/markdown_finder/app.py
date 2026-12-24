@@ -496,7 +496,7 @@ class FinderWindow(QMainWindow):
     def escape_action(self):
         tab = self.current_reader()
         if tab is not None:
-            tab.close_find()
+            tab.escape_action()
         elif self._last_reader is not None and self.tabs.indexOf(self._last_reader) >= 0:
             self.tabs.setCurrentWidget(self._last_reader)
             self._last_reader.view.setFocus()

@@ -1,6 +1,6 @@
 """Offline Markdown-to-HTML rendering, independent of the Qt user interface.
 
-HTML comments are hidden and only details/summary markup is enabled; other
+HTML comments are hidden. Only disclosures and local image markup are enabled; other
 document HTML is escaped and document scripts are never executed. Remote
 subresources are blocked by the generated Content Security Policy; local and
 data-URI images work. Navigation is handled separately by the reader widget.
@@ -27,6 +27,7 @@ from pygments.util import ClassNotFound
 
 from .comments import comments_plugin
 from .disclosures import disclosures_plugin
+from .images import images_plugin
 
 
 @dataclass(frozen=True)
@@ -73,6 +74,8 @@ def _inline_title(tokens: list[Token] | None) -> str:
             pieces.append(" ")
         elif token.type == "image":
             pieces.append(_inline_title(token.children))
+        elif token.type == "html_inline" and "image_alt" in token.meta:
+            pieces.append(token.meta["image_alt"])
     return "".join(pieces).strip()
 
 
@@ -100,6 +103,7 @@ def render_markdown(source: str, *, path: Path) -> RenderedDocument:
     parser = MarkdownIt("commonmark", {"html": False, "highlight": _highlight_code})
     parser.enable(["table", "strikethrough"])
     parser.use(tasklists_plugin).use(footnote_plugin).use(disclosures_plugin).use(comments_plugin)
+    parser.use(images_plugin)
     environment: dict = {}
     tokens = parser.parse(source.removeprefix("\ufeff"), environment)
 

@@ -87,6 +87,59 @@ class ReaderIntegrationTests(unittest.TestCase):
         self.assertIs(again, tab)
         self.assertEqual(self.window.tabs.count(), 2)
 
+    def test_picture_switches_variant_and_preview_preserves_reading_position(self):
+        for name, width in [("dark", 640), ("light", 320)]:
+            (self.root / f"{name}.svg").write_text(
+                f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{width//2}"/>',
+                encoding="utf-8",
+            )
+        self.first.write_text(
+            '段落\n\n' * 18 +
+            '<a href="light.svg">\n<picture>\n'
+            '  <source media="(prefers-color-scheme: dark)" srcset="dark.svg">\n'
+            '  <img alt="管線" src="light.svg" width="100%">\n</picture>\n</a>\n\n'
+            + '後文\n\n' * 30, encoding="utf-8",
+        )
+        tab = self.open_first()
+        tab._set_image_scheme(Qt.ColorScheme.Light)
+        wait_until(lambda: javascript(tab, "document.images[0].naturalWidth") == 320)
+        tab._set_image_scheme(Qt.ColorScheme.Dark)
+        wait_until(lambda: javascript(tab, "document.images[0].naturalWidth") == 640)
+        self.assertTrue(javascript(tab, "document.images[0].classList.contains('dark-image')"))
+        javascript(tab, "document.images[0].scrollIntoView({block:'center'}); true")
+        before = javascript(tab, "window.scrollY")
+        zoom = tab.view.zoomFactor()
+        self.assertGreater(before, 0)
+        javascript(tab, "document.images[0].click(); true")
+        wait_until(lambda: javascript(tab, "document.querySelector('dialog[open] img')?.naturalWidth") == 640)
+        self.assertTrue(javascript(tab, "document.querySelector('.image-stage').classList.contains('dark-image')"))
+        width = javascript(tab, "document.querySelector('dialog img').width")
+        javascript(tab, "document.querySelector('button[aria-label=放大]').click(); true")
+        self.assertGreater(javascript(tab, "document.querySelector('dialog img').width"), width)
+        tab._set_image_scheme(Qt.ColorScheme.Light)
+        wait_until(lambda: javascript(tab, "document.querySelector('dialog img').naturalWidth") == 320)
+        QTest.keyClick(tab.view.focusProxy() or tab.view, Qt.Key.Key_Escape)
+        wait_until(lambda: javascript(tab, "document.querySelector('dialog') === null"))
+        self.assertEqual(javascript(tab, "window.scrollY"), before)
+        self.assertEqual(tab.view.zoomFactor(), zoom)
+        self.assertEqual(self.external_urls, [])
+
+    def test_missing_picture_variant_falls_back_and_ordinary_image_links_work(self):
+        self.first.write_text(
+            '<picture><source media="(prefers-color-scheme: dark)" srcset="missing.png">'
+            '<img src="assets/中文 圖.svg"></picture>\n\n'
+            '[![圖](assets/中文%20圖.svg)](https://example.invalid/docs)\n',
+            encoding="utf-8",
+        )
+        tab = self.open_first()
+        tab._set_image_scheme(Qt.ColorScheme.Dark)
+        wait_until(lambda: javascript(tab, "document.querySelector('source') === null"))
+        wait_until(lambda: javascript(tab, "document.images[0].naturalWidth") == 160)
+        javascript(tab, "document.images[1].click(); true")
+        wait_until(lambda: bool(self.external_urls))
+        self.assertEqual(self.external_urls, ["https://example.invalid/docs"])
+        self.assertTrue(javascript(tab, "document.querySelector('dialog') === null"))
+
     def test_cross_document_and_external_links(self):
         first = self.open_first()
         javascript(first, "document.querySelector('a[href*=second]').click(); true")

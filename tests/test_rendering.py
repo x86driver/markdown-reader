@@ -320,6 +320,52 @@ class RenderingTests(unittest.TestCase):
         self.assertEqual([link["href"] for link in parsed.attributes("a")], ["https://example.com"])
         self.assertIn("&lt;script&gt;", document.html)
 
+    def test_local_picture_rebuilt_with_only_safe_attributes(self):
+        parsed = HTMLDocument(self.render(
+            '<a href="img/light.svg" target="_blank" onclick="bad()">\n'
+            '<picture style="display:none">\n'
+            '  <source media="(prefers-color-scheme: dark)" srcset="img/深 色.svg" onerror="bad()">\n'
+            '  <img src="img/light.svg" alt="A &amp; B &quot; onerror=&quot;x" width="100%" '
+            'style="display:none" srcset="https://example.invalid/evil.svg" onload="bad()">\n'
+            '</picture>\n</a>\n'
+        ).html)
+        self.assertEqual(parsed.attributes("a"), [{"href": "img/light.svg"}])
+        self.assertEqual(parsed.attributes("picture"), [{}])
+        self.assertEqual(parsed.attributes("source"), [
+            {"media": "(prefers-color-scheme: dark)", "srcset": "img/深%20色.svg"},
+        ])
+        self.assertEqual(parsed.attributes("img"), [
+            {"src": "img/light.svg", "alt": 'A & B " onerror="x', "width": "100%"},
+        ])
+
+    def test_local_image_contexts_and_literal_examples(self):
+        doc = self.render(
+            "# <IMG src='圖.png' alt='標題' title='流程' width=360 />\n\n"
+            '> <img src="圖.webp" width="1;display:none">\n\n'
+            '<!-- <img src="hidden.png"> -->\n'
+            '`<img src="inline.png">`\n\n\\<img src="escaped.png">\n\n'
+            '```html\n<picture><img src="code.png"></picture>\n```\n'
+        )
+        self.assertEqual(doc.title, "標題")
+        self.assertEqual(HTMLDocument(doc.html).attributes("img"), [
+            {"src": "圖.png", "alt": "標題", "title": "流程", "width": "360"},
+            {"src": "圖.webp", "alt": ""},
+        ])
+
+    def test_unsafe_html_image_urls_and_source_lists_never_become_active(self):
+        for bad in ("//example.invalid/a.svg", "https://example.invalid/a.svg",
+                    "file://server/a.png", "jav&#x61;script:foo.png", "a&#10;b.png",
+                    "data:text/html,x.svg", "&#92;&#92;server/a.png", "doc.html"):
+            with self.subTest(bad=bad):
+                parsed = HTMLDocument(self.render(
+                    f'<img src="{bad}">\n\n<a href="{bad}"><img src="local.png"></a>\n\n'
+                    f'<picture><source srcset="{bad}"><source srcset="ok.svg, https://x/a.svg">'
+                    '<source media="print" srcset="print.svg"><img src="fallback.svg"></picture>'
+                ).html)
+                self.assertEqual([img["src"] for img in parsed.attributes("img")], ["local.png", "fallback.svg"])
+                self.assertFalse(parsed.attributes("source"))
+                self.assertFalse(parsed.attributes("a"))
+
     def test_csp_blocks_remote_subresources_and_document_scripts(self):
         document = self.render("![Remote](https://example.com/tracker.png)")
         parsed = HTMLDocument(document.html)

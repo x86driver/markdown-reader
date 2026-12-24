@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import json
 import math
+from importlib.resources import files
 from pathlib import Path
 import tempfile
 from typing import Callable
 
 from PySide6.QtCore import QEvent, QFileSystemWatcher, QThread, QTimer, Qt, QUrl, Signal
-from PySide6.QtGui import QDesktopServices, QKeySequence, QShortcut
-from PySide6.QtWebEngineCore import QWebEnginePage, QWebEngineSettings
+from PySide6.QtGui import QDesktopServices, QGuiApplication, QKeySequence, QShortcut
+from PySide6.QtWebEngineCore import QWebEnginePage, QWebEngineScript, QWebEngineSettings
 from PySide6.QtWebEngineWidgets import QWebEngineView
 from PySide6.QtWidgets import (
     QAbstractItemView, QFrame, QHBoxLayout, QLabel, QLineEdit, QMenu, QPushButton, QSplitter,
@@ -18,6 +19,10 @@ from PySide6.QtWidgets import (
 )
 
 from .rendering import RenderedDocument, render_document
+
+
+_IMAGE_VIEWER = files("markdown_finder").joinpath("assets", "image-viewer.js").read_text(encoding="utf-8")
+_APP_WORLD = QWebEngineScript.ScriptWorldId.ApplicationWorld.value
 
 
 _OUTLINE_ANCHOR_SCRIPT = """
@@ -265,6 +270,7 @@ class DocumentTab(QWidget):
         self.view.installEventFilter(self)
         self.page = ReaderPage(self, self.view)
         self.view.setPage(self.page)
+        QGuiApplication.styleHints().colorSchemeChanged.connect(self._set_image_scheme)
         settings = self.page.settings()
         for attribute in (
             QWebEngineSettings.WebAttribute.LocalContentCanAccessRemoteUrls,
@@ -695,6 +701,9 @@ class DocumentTab(QWidget):
             self.document = self._pending_document
             self._pending_document = None
             self.loaded = True
+            if "<img " in self.document.html:
+                self.page.runJavaScript(_IMAGE_VIEWER, _APP_WORLD)
+                self._set_image_scheme(QGuiApplication.styleHints().colorScheme())
             self._populate_outline(self.document)
             self._fit_reference_width = None
             if self.fit_width_button.isChecked():
@@ -787,6 +796,25 @@ class DocumentTab(QWidget):
             " for (let parent = target.parentElement; parent; parent = parent.parentElement)"
             " if (parent.tagName === 'DETAILS') parent.open = true;"
             " target.scrollIntoView({block: 'start'}); } }"
+        )
+
+    def _set_image_scheme(self, scheme):
+        if self._closing or not self.loaded:
+            return
+        preference = {Qt.ColorScheme.Dark: "dark", Qt.ColorScheme.Light: "light"}.get(scheme)
+        self.page.runJavaScript(
+            f"window.setImageScheme?.({json.dumps(preference)})", _APP_WORLD,
+        )
+
+    def escape_action(self):
+        # The main window shortcut consumes Escape before the native HTML dialog.
+        def dismissed(closed):
+            if not closed and not self._closing:
+                self.close_find()
+
+        self.page.runJavaScript(
+            "(() => { const d = document.querySelector('dialog.image-viewer[open]');"
+            " d?.close(); return !!d; })()", _APP_WORLD, dismissed,
         )
 
     def focus_find(self):
